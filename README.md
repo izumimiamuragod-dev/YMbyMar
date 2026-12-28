@@ -4,10 +4,8 @@
 
 ## Скриншот
 
-> [!NOTE]
-> **Скриншот**
->
-> *Здесь будет скриншот интерфейса Яндекс Музыка by:Maryf — открой редактирование `README.md` на GitHub и просто перетащи сюда свою картинку.*
+<img width="1269" height="789" alt="image" src="https://github.com/user-attachments/assets/b5b05bc5-dfee-45f8-a78c-2637cd44b488" />
+
 
 ## Что внутри
 
