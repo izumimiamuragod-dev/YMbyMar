@@ -1,6 +1,6 @@
 [package]
 name = "ym-maryf"
-version = "1.0.0"
+version = "1.1.0"
 description = "Яндекс Музыка by:Maryf — оптимизированный Tauri-клиент"
 authors = ["Maryf"]
 edition = "2021"
@@ -30,16 +30,17 @@ open = "5"
 semver = "1"
 directories = "5"
 uuid = { version = "1", features = ["v4"] }
-base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 winreg = "0.55"

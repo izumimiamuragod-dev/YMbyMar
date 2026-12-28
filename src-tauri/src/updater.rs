@@ -40,18 +40,13 @@ pub async fn check_for_updates() -> UpdateInfo {
         html_url: GITHUB_REPO_URL.to_string(),
     };
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .user_agent(format!("YandexMusicByMaryf/{MOD_VERSION}"))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return fallback,
-    };
+    let client = crate::store::shared_http_client();
 
     let resp = match client
         .get(GITHUB_API_LATEST)
+        .timeout(std::time::Duration::from_secs(8))
         .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", format!("YandexMusicByMaryf/{MOD_VERSION}"))
         .send()
         .await
     {

@@ -1,8 +1,24 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, RwLock};
 use uuid::Uuid;
+
+/// Shared TLS/HTTP client (`OnceLock`) reused across `http_fetch`, `downloader`, `updater`, and `scrobbler`
+/// so we only initialize ONE rustls root-cert store and connection pool in RAM.
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::limited(6))
+            .pool_max_idle_per_host(6)
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) YandexMusicByMaryf/1.0")
+            .build()
+            .unwrap_or_default()
+    })
+}
 
 pub const DISCORD_APP_ID: &str = "1586406871038693419";
 pub const DISCORD_AUTHOR_URL: &str = "https://discord.com/users/889800164036980776";
@@ -53,6 +69,8 @@ pub struct AppStore {
     mod_storage_path: PathBuf,
     config: RwLock<Value>,
     mod_storage: RwLock<Value>,
+    config_dirty: AtomicBool,
+    flush_scheduled: AtomicBool,
 }
 
 impl AppStore {
@@ -75,6 +93,8 @@ impl AppStore {
             mod_storage_path,
             config: RwLock::new(cfg),
             mod_storage: RwLock::new(mod_st),
+            config_dirty: AtomicBool::new(false),
+            flush_scheduled: AtomicBool::new(false),
         }
     }
 
@@ -91,8 +111,51 @@ impl AppStore {
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         set_by_dot_path(&mut guard, key, value);
         let snapshot = guard.clone();
+        self.config_dirty.store(false, Ordering::Release);
         drop(guard);
         let _ = save_json(&self.config_path, &snapshot);
+    }
+
+    /// Update in-memory config immediately and flush to disk once after ~450ms of quiet time.
+    /// Eliminates synchronous disk I/O micro-freezes during WindowEvent::Resized drags!
+    pub fn set_debounced(self: &std::sync::Arc<Self>, key: &str, value: Value) {
+        {
+            let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+            set_by_dot_path(&mut guard, key, value);
+        }
+        self.config_dirty.store(true, Ordering::Release);
+        if !self.flush_scheduled.swap(true, Ordering::AcqRel) {
+            let me = self.clone();
+            std::thread::Builder::new()
+                .name("config-flush".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(450));
+                        if me.config_dirty.swap(false, Ordering::AcqRel) {
+                            let snapshot = me.snapshot();
+                            let _ = save_json(&me.config_path, &snapshot);
+                        } else {
+                            me.flush_scheduled.store(false, Ordering::Release);
+                            // Re-check once to avoid losing a concurrent write between swap & store
+                            if me.config_dirty.load(Ordering::Acquire) {
+                                if !me.flush_scheduled.swap(true, Ordering::AcqRel) {
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                })
+                .ok();
+        }
+    }
+
+    /// Flush any pending debounced config changes synchronously (call on close/quit).
+    pub fn flush_if_dirty(&self) {
+        if self.config_dirty.swap(false, Ordering::AcqRel) {
+            let snapshot = self.snapshot();
+            let _ = save_json(&self.config_path, &snapshot);
+        }
     }
 
     pub fn snapshot(&self) -> Value {

@@ -177,7 +177,7 @@ class Loop {
   }
   start() {
     if (!this.active)
-      if (((this.active = !0), (this.last = performance.now()), this.useRaf)) {
+      if (((this.active = !0), (this.last = performance.now() - this.currentInterval()), this.useRaf)) {
         const t = (e) => {
           if (!this.active) return;
           const i = e - this.last;
@@ -192,6 +192,7 @@ class Loop {
             e = t - this.last;
           ((this.last = t), this.fn(e));
         };
+        t();
         this.timer = setInterval(t, this.currentInterval());
       }
   }
@@ -259,7 +260,7 @@ class UniformState {
   }
   get dpr() {
     try {
-      return Math.min(2, Math.max(1, self.devicePixelRatio || 1));
+      return Math.min(1.5, Math.max(1, self.devicePixelRatio || 1));
     } catch {
       return 1;
     }
@@ -374,12 +375,14 @@ class Engine {
         antialias: this.uniforms.options.antialias,
         preserveDrawingBuffer: false,
         premultipliedAlpha: this.transparent,
+        powerPreference: "low-power",
       }) ||
       this.canvas.getContext("webgl", {
         alpha: this.transparent,
         antialias: this.uniforms.options.antialias,
         preserveDrawingBuffer: false,
         premultipliedAlpha: this.transparent,
+        powerPreference: "low-power",
       });
     if (!e) throw new Error("WebGL context not available");
     ((this.gl = e),
@@ -390,7 +393,8 @@ class Engine {
       (this.bufPos = null),
       (this.uLocs = {}),
       (this.enabled = !0),
-      (this.baseFps = null != t.fps ? t.fps : 60),
+      (this.visible = !0),
+      (this.baseFps = Math.min(60, null != t.fps ? t.fps : 60)),
       (this.loop = new Loop(this.baseFps, (t) => this.render(t))),
       (this.prev = {}),
       this.setupGL(!0),
@@ -405,7 +409,7 @@ class Engine {
       },
       i = () => {
         try {
-          (this.setupGL(!1), this.buildProgram(), this.enabled && this.loop.start());
+          (this.setupGL(!1), this.buildProgram(), this.syncLoop());
         } catch (t) {
           post("vibe-animation-worker-error", String((t && t.message) || t || "Context restore failed"));
         }
@@ -562,11 +566,17 @@ class Engine {
   idle() {
     (this.uniforms.updateEnergy(0.2), this.uniforms.updatePlayingState(!1));
   }
+  syncLoop() {
+    this.enabled && this.visible ? this.loop.start() : this.loop.stop();
+  }
+  setVisible(t) {
+    ((this.visible = !!t), this.syncLoop());
+  }
   enable() {
-    ((this.enabled = !0), this.loop.start());
+    ((this.enabled = !0), this.syncLoop());
   }
   disable() {
-    ((this.enabled = !1), this.loop.stop());
+    ((this.enabled = !1), this.syncLoop());
   }
   updateLayout(t) {
     const e = t && t.isMobile;
@@ -618,6 +628,9 @@ self.addEventListener("message", (t) => {
         break;
       case "vibe-animation-worker-disable":
         engine && engine.disable();
+        break;
+      case "vibe-animation-worker-visibility":
+        engine && engine.setVisible(n);
         break;
       case "vibe-animation-worker-idle-animation":
         engine && engine.idle();

@@ -98,7 +98,25 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    use tauri_plugin_global_shortcut::{Code, ShortcutState};
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    let action = match shortcut.key {
+                        Code::MediaPlayPause => Some("TOGGLE_PLAY"),
+                        Code::MediaTrackNext => Some("MOVE_FORWARD"),
+                        Code::MediaTrackPrevious => Some("MOVE_BACKWARD"),
+                        _ => None,
+                    };
+                    if let Some(act) = action {
+                        let _ = app.emit_to("main", "tray-player-action", act);
+                    }
+                })
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             commands::get_config_snapshot,
             commands::store_get,
@@ -201,6 +219,7 @@ pub fn run() {
                         }
                         "quit" => {
                             if let Some(st) = app.try_state::<AppState>() {
+                                st.store.flush_if_dirty();
                                 st.rpc.clear();
                             }
                             app.exit(0);
@@ -371,12 +390,17 @@ pub fn run() {
             let store_for_ev = store.clone();
             let app_for_ev = app.handle().clone();
             let win_for_ev = win.clone();
+            let anim_active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let anim_flag_ev = anim_active_flag.clone();
             win.on_window_event(move |event| match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
+                    store_for_ev.flush_if_dirty();
                     if store_for_ev.get_bool("modSettings.window.toTray", true) {
                         api.prevent_close();
                         let _ = win_for_ev.hide();
+                        anim_flag_ev.store(false, std::sync::atomic::Ordering::Release);
                         let _ = app_for_ev.emit("window-visibility-changed", false);
+                        let _ = app_for_ev.emit_to("main", "window-animation-active", false);
                         win_sys::trim_app_memory();
                     }
                 }
@@ -387,7 +411,7 @@ pub fn run() {
                         let scale = win_for_ev.scale_factor().unwrap_or(1.0).max(0.5);
                         let logical_w = (size.width as f64 / scale).round().max(760.0) as u32;
                         let logical_h = (size.height as f64 / scale).round().max(540.0) as u32;
-                        store_for_ev.set(
+                        store_for_ev.set_debounced(
                             "windowDimensions",
                             serde_json::json!({
                                 "width": logical_w,
@@ -399,15 +423,56 @@ pub fn run() {
                 }
                 tauri::WindowEvent::Focused(focused) => {
                     let _ = app_for_ev.emit("window-focus-changed", *focused);
+                    // Resume wave INSTANTLY (0ms cooldown!) when user focuses the window
+                    if *focused && !anim_flag_ev.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        let _ = app_for_ev.emit_to("main", "window-animation-active", true);
+                        let _ = app_for_ev.emit("window-visibility-changed", true);
+                    }
                 }
                 _ => {}
             });
 
-            // --- Startup GitHub update check (asks user, NEVER auto-updates) ---
+            // --- Global Media Keys (MediaPlayPause / Next / Previous ONLY — never steals Ctrl+Arrows!) ---
+            {
+                use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut};
+                let gs = app.global_shortcut();
+                for code in [
+                    Code::MediaPlayPause,
+                    Code::MediaTrackNext,
+                    Code::MediaTrackPrevious,
+                ] {
+                    let _ = gs.register(Shortcut::new(None, code));
+                }
+            }
+
+            // --- Smart WebGL Wave Animation Pause Monitor (fast 180ms poll, instant startup!) ---
+            // Pauses wave animation ONLY when main window is:
+            //   hidden in tray, minimized, under a fullscreen app, OR completely occluded by other windows.
+            // Emits `window-animation-active` ONLY on transitions (zero IPC spam!).
+            let app_for_anim = app.handle().clone();
+            let anim_flag_poll = anim_active_flag.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                loop {
+                    let should_pause = app_for_anim
+                        .get_webview_window("main")
+                        .map(|w| win_sys::should_pause_animation(&w))
+                        .unwrap_or(true);
+                    let active = !should_pause;
+                    let prev = anim_flag_poll.swap(active, std::sync::atomic::Ordering::AcqRel);
+                    if active != prev {
+                        let _ = app_for_anim.emit_to("main", "window-animation-active", active);
+                        let _ = app_for_anim.emit("window-visibility-changed", active);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                }
+            });
+
+            // --- Startup GitHub update check (runs fully in background, asks user, NEVER auto-updates) ---
             let app_for_upd = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                // Give the UI a couple seconds to finish hydrating first
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                // Give the splash animation and UI time to finish rendering first
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 let info = updater::check_for_updates().await;
                 if info.available {
                     let _ = app_for_upd.emit_to("main", "maryf:update-available", info);

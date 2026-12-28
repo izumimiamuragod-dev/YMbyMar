@@ -63,7 +63,7 @@
       }
       mediaOrigState.delete(el);
     });
-    document.querySelectorAll("audio, video").forEach((el) => {
+    document.querySelectorAll("audio").forEach((el) => {
       const saved = mediaOrigState.get(el);
       if (saved) {
         try { origVolumeDesc?.set?.call(el, saved.volume); } catch {}
@@ -72,7 +72,7 @@
     });
   };
   window.__MARYF_SILENCE_ALL_MEDIA__ = () => {
-    document.querySelectorAll("audio, video").forEach(silenceMedia);
+    document.querySelectorAll("audio").forEach(silenceMedia);
     trackedMedia.forEach(silenceMedia);
   };
   window.__MARYF_RESTORE_ALL_MEDIA__ = restoreAllMedia;
@@ -85,7 +85,7 @@
         return origMutedDesc.get.call(this);
       },
       set(v) {
-        if (window.__MARYF_PRELOADING__) {
+        if (window.__MARYF_PRELOADING__ && this.tagName === "AUDIO") {
           snapshotMedia(this);
           const s = mediaOrigState.get(this);
           if (s) s.muted = Boolean(v);
@@ -103,7 +103,7 @@
         return origVolumeDesc.get.call(this);
       },
       set(v) {
-        if (window.__MARYF_PRELOADING__) {
+        if (window.__MARYF_PRELOADING__ && this.tagName === "AUDIO") {
           snapshotMedia(this);
           const s = mediaOrigState.get(this);
           if (s && Number.isFinite(Number(v))) s.volume = Number(v);
@@ -115,7 +115,7 @@
   }
   if (typeof origMediaPlay === "function") {
     HTMLMediaElement.prototype.play = function () {
-      if (window.__MARYF_PRELOADING__) {
+      if (window.__MARYF_PRELOADING__ && this.tagName === "AUDIO") {
         silenceMedia(this);
       }
       return origMediaPlay.apply(this, arguments);
@@ -281,21 +281,8 @@
       return false;
     }
   };
-  const bytesToBase64 = (bytes) => {
-    let bin = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-    }
-    return btoa(bin);
-  };
-  const base64ToBytes = (b64) => {
-    if (!b64) return new Uint8Array(0);
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  };
+  const textEncoder = new TextEncoder();
+  const textDecoder = new TextDecoder("utf-8");
   const extractHeaders = (h) => {
     const out = {};
     if (!h) return out;
@@ -308,14 +295,25 @@
     }
     return out;
   };
-  const encodeBody = async (body) => {
+  const encodeBodyBytes = async (body) => {
     if (body == null) return null;
-    if (typeof body === "string") return bytesToBase64(new TextEncoder().encode(body));
-    if (body instanceof ArrayBuffer) return bytesToBase64(new Uint8Array(body));
-    if (ArrayBuffer.isView(body)) return bytesToBase64(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
-    if (body instanceof URLSearchParams) return bytesToBase64(new TextEncoder().encode(body.toString()));
-    if (body instanceof Blob) return bytesToBase64(new Uint8Array(await body.arrayBuffer()));
-    return bytesToBase64(new TextEncoder().encode(String(body)));
+    if (typeof body === "string") return Array.from(textEncoder.encode(body));
+    if (body instanceof ArrayBuffer) return Array.from(new Uint8Array(body));
+    if (ArrayBuffer.isView(body)) return Array.from(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+    if (body instanceof URLSearchParams) return Array.from(textEncoder.encode(body.toString()));
+    if (body instanceof Blob) return Array.from(new Uint8Array(await body.arrayBuffer()));
+    return Array.from(textEncoder.encode(String(body)));
+  };
+  // Decode zero-base64 binary packet from Rust `http_fetch`: [u32_le metaLen][JSON meta][raw body bytes]
+  const decodeFetchPacket = (buf) => {
+    const view = buf instanceof ArrayBuffer ? new Uint8Array(buf) : ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : null;
+    if (!view || view.byteLength < 4) return null;
+    const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
+    const metaLen = dv.getUint32(0, true);
+    if (4 + metaLen > view.byteLength) return null;
+    const meta = JSON.parse(textDecoder.decode(view.subarray(4, 4 + metaLen)));
+    const body = view.subarray(4 + metaLen);
+    return { ...meta, body };
   };
 
   const origFetch = window.fetch;
@@ -339,17 +337,17 @@
             ...extractHeaders(init?.headers),
           };
           const rawBody = init?.body !== undefined ? init.body : (typeof input === "object" && input instanceof Request && method !== "GET" && method !== "HEAD" ? await input.clone().arrayBuffer() : null);
-          const bodyBase64 = await encodeBody(rawBody);
-          const res = await window.__TAURI__.core.invoke("http_fetch", {
+          const bodyBytes = await encodeBodyBytes(rawBody);
+          const rawResp = await window.__TAURI__.core.invoke("http_fetch", {
             url,
             method,
             headers: hdrs,
-            bodyBase64,
+            bodyBytes,
           });
+          const res = decodeFetchPacket(rawResp);
           if (res && typeof res.status === "number") {
-            const bytes = base64ToBytes(res.bodyBase64);
             const noBody = res.status === 204 || res.status === 205 || res.status === 304 || method === "HEAD";
-            return new Response(noBody ? null : bytes, {
+            return new Response(noBody ? null : res.body, {
               status: res.status,
               statusText: res.statusText || "",
               headers: res.headers || {},
@@ -409,16 +407,17 @@
         const hdrs = this.__ymHeaders || {};
         (async () => {
           try {
-            const bodyBase64 = await encodeBody(body);
-            const res = await window.__TAURI__.core.invoke("http_fetch", {
+            const bodyBytes = await encodeBodyBytes(body);
+            const rawResp = await window.__TAURI__.core.invoke("http_fetch", {
               url,
               method,
               headers: hdrs,
-              bodyBase64,
+              bodyBytes,
             });
+            const res = decodeFetchPacket(rawResp);
             if (!res || typeof res.status !== "number") throw new Error("Empty http_fetch response");
-            const bytes = base64ToBytes(res.bodyBase64);
-            const text = new TextDecoder("utf-8").decode(bytes);
+            const bytes = res.body;
+            const text = textDecoder.decode(bytes);
             const rt = self.responseType || "";
             const responseVal =
               rt === "arraybuffer" ? bytes.buffer :
@@ -487,7 +486,7 @@
   // ------------------------------------------------------------------
   const localCache = {
     config: {
-      version: "1.0.0",
+      version: "1.1.0",
       isDevtoolsEnabled: false,
       sendAnonymizedMetrics: false,
       enableAutoUpdates: false,
@@ -648,11 +647,36 @@
   });
 
   listen("tray-player-action", (action) => {
-    emitLocal("PLAYER_ACTION", action);
+    if (!dispatchMiniPlayerButton(action)) {
+      emitLocal("PLAYER_ACTION", action);
+    }
   });
 
+  // Lightweight bounded image cache for avatars & track covers (zero redundant downloads)
+  const warmedImages = new Set();
+  function warmImageUrl(url) {
+    if (!url || typeof url !== "string" || !url.startsWith("https://")) return;
+    if (warmedImages.has(url)) return;
+    if (warmedImages.size >= 60) {
+      const first = warmedImages.values().next().value;
+      warmedImages.delete(first);
+    }
+    warmedImages.add(url);
+    if ("caches" in window) {
+      caches.open("ym-maryf-img-v1").then((c) => {
+        c.match(url).then((hit) => {
+          if (!hit) c.add(url).catch(() => {});
+        });
+      }).catch(() => {});
+    }
+  }
+
   listen("miniplayer-state", (info) => {
-    if (info && typeof info === "object") lastMpState = info;
+    if (info && typeof info === "object") {
+      lastMpState = info;
+      const raw = info.track?.coverUri || info.track?.imageUrl;
+      if (raw) warmImageUrl((raw.startsWith("http") ? raw : "https://" + raw).replace(/%%/g, "400x400"));
+    }
     emitLocal("PLAYER_STATE", info);
     emitLocal("MINIPLAYER_PLAYER_STATE", info);
   });
@@ -768,19 +792,73 @@
   });
 
   // ------------------------------------------------------------------
-  // 4. Optimization: pause/throttle heavy background vibe animation when hidden in tray
+  // 4. Smart WebGL Wave Pause: pauses animation ONLY when window is
+  //    occluded by another window, minimized, hidden in tray, or under a fullscreen app!
   // ------------------------------------------------------------------
-  let windowHidden = false;
+  let animPaused = false;
+  window.__MARYF_ANIM_PAUSED__ = false;
+  const vibeWorkers = new Set();
+  const OrigWorker = window.Worker;
+  if (typeof OrigWorker === "function") {
+    const WrappedWorker = function (scriptURL, options) {
+      const w = new OrigWorker(scriptURL, options);
+      try {
+        const origPost = w.postMessage.bind(w);
+        w.postMessage = function (msg, transfer) {
+          if (msg && msg.type === "vibe-animation-worker-init" && !vibeWorkers.has(w)) {
+            vibeWorkers.add(w);
+            const origTerm = w.terminate.bind(w);
+            w.terminate = function () {
+              vibeWorkers.delete(w);
+              return origTerm();
+            };
+            if (animPaused) {
+              origPost(msg, transfer);
+              try { origPost({ type: "vibe-animation-worker-visibility", payload: false }); } catch {}
+              return;
+            }
+          }
+          return origPost(msg, transfer);
+        };
+      } catch {}
+      return w;
+    };
+    WrappedWorker.prototype = OrigWorker.prototype;
+    window.Worker = WrappedWorker;
+  }
   const origRAF = window.requestAnimationFrame.bind(window);
+  const pausedRafQueue = new Map();
+  let nextPausedRafId = 1;
   window.requestAnimationFrame = function (cb) {
-    if (windowHidden) {
-      return setTimeout(() => cb(performance.now()), 500);
+    if (animPaused) {
+      const pid = nextPausedRafId++;
+      const tid = setTimeout(() => {
+        pausedRafQueue.delete(pid);
+        try { cb(performance.now()); } catch {}
+      }, 450);
+      pausedRafQueue.set(pid, { tid, cb });
+      return pid;
     }
     return origRAF(cb);
   };
-  listen("window-visibility-changed", (visible) => {
-    windowHidden = !visible;
-  });
+  const setAnimActive = (active) => {
+    const nextPaused = !active;
+    if (nextPaused === animPaused) return;
+    animPaused = nextPaused;
+    window.__MARYF_ANIM_PAUSED__ = nextPaused;
+    if (active && pausedRafQueue.size > 0) {
+      pausedRafQueue.forEach(({ tid, cb }) => {
+        clearTimeout(tid);
+        origRAF(cb);
+      });
+      pausedRafQueue.clear();
+    }
+    vibeWorkers.forEach((w) => {
+      try { w.postMessage({ type: "vibe-animation-worker-visibility", payload: Boolean(active) }); } catch {}
+    });
+  };
+  listen("window-animation-active", (active) => setAnimActive(Boolean(active)));
+  listen("window-visibility-changed", (visible) => setAnimActive(Boolean(visible)));
 
   // ------------------------------------------------------------------
   // 5. Expose YM & Mod globals expected by frontend/ & yandexMusicMod
@@ -795,7 +873,7 @@
   window.YNISON_INTERCEPT_PLAYBACK = Boolean(localCache.config.ynisonInterceptPlayback ?? false);
   window.GLOBAL_SHORTCUTS = Boolean(modSettings().globalShortcuts?.enable ?? true);
   window.VERSION = "5.97.3";
-  window.PULSE_VERSION = "1.0.0 by:Maryf";
+  window.PULSE_VERSION = "1.1.0 by:Maryf";
   window.HOST_VERSION = "5.97.3";
   window.BRANCH = "maryf";
   window.PLATFORM = "win32";
@@ -1189,14 +1267,18 @@
     if (document.title !== BRAND) {
       document.title = BRAND;
     }
-    if (!window.__MARYF_TITLE_OBS__) {
-      const target = document.head || document.documentElement;
+    if (!window.__MARYF_TITLE_OBS__ && document.head) {
       const obs = new MutationObserver(() => {
         if (document.title !== BRAND) {
           document.title = BRAND;
         }
       });
-      obs.observe(target, { childList: true, subtree: true, characterData: true });
+      // Lightweight: watch direct children of <head> (catches Next.js <title> swaps without subtree spam!)
+      obs.observe(document.head, { childList: true });
+      const titleEl = document.head.querySelector("title");
+      if (titleEl) {
+        obs.observe(titleEl, { childList: true, characterData: true });
+      }
       window.__MARYF_TITLE_OBS__ = obs;
     }
   }
@@ -1664,7 +1746,22 @@
       });
     };
 
-    const obs = new MutationObserver(checkAll);
+    let checkTimer = null;
+    let settled = false;
+    const obs = new MutationObserver(() => {
+      if (checkTimer) return;
+      checkTimer = setTimeout(() => {
+        checkTimer = null;
+        checkAll();
+        if (!settled && document.querySelector(".UserWidget-Content[data-maryf-watched='1']")) {
+          const spin = document.querySelector(".UserWidget-Content .UserWidget-Spin");
+          if (!spin) {
+            settled = true;
+            obs.disconnect();
+          }
+        }
+      }, 150);
+    });
     obs.observe(document.documentElement, { childList: true, subtree: true });
     checkAll();
   }
@@ -2180,7 +2277,7 @@
       if (typeof window.__MARYF_SILENCE_ALL_MEDIA__ === "function") {
         window.__MARYF_SILENCE_ALL_MEDIA__();
       } else {
-        document.querySelectorAll("audio, video").forEach((a) => { a.muted = true; a.volume = 0; });
+        document.querySelectorAll("audio").forEach((a) => { a.muted = true; a.volume = 0; });
       }
     };
     const restoreAll = () => {
@@ -2193,7 +2290,8 @@
       const pb = findPauseBtn();
       if (pb) pb.click();
       emitLocal("PLAYER_ACTION", "PAUSE");
-      document.querySelectorAll("audio, video").forEach((a) => {
+      // Strictly pause ONLY <audio> — NEVER touch <video> (like SplashScreen_video.webm)!
+      document.querySelectorAll("audio").forEach((a) => {
         try {
           a.pause();
           if (a.currentTime < 3) a.currentTime = 0;
@@ -2201,9 +2299,9 @@
       });
     };
 
-    // Keep muting immediately on any audio `play` / `playing` event during preload
+    // Keep muting immediately on any <audio> `play` / `playing` event during preload
     const onPlayCapture = (e) => {
-      if (window.__MARYF_PRELOADING__ && e.target instanceof HTMLMediaElement) {
+      if (window.__MARYF_PRELOADING__ && e.target instanceof HTMLAudioElement) {
         muteAll();
         if (hasTrackLoaded()) {
           try {
@@ -2295,6 +2393,17 @@
       }
     }, 150);
   }
+
+  // Safety net: ensure SplashScreen overlay can never stay stuck over the app forever
+  setTimeout(() => {
+    const splash = document.querySelector('[class*="SplashScreen_root"]');
+    if (splash) {
+      splash.style.transition = "opacity 0.25s ease";
+      splash.style.opacity = "0";
+      splash.style.pointerEvents = "none";
+      setTimeout(() => splash.remove(), 300);
+    }
+  }, 4000);
 
   syncReady.then(applyWavePolish);
 

@@ -99,16 +99,14 @@ pub async fn download_track(
         return json!({ "error": "Некорректная или пустая ссылка для скачивания" });
     };
 
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) YandexMusicByMaryf/1.0")
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return json!({ "error": e.to_string() }),
-    };
+    let client = crate::store::shared_http_client();
 
-    let resp = match client.get(url).send().await {
+    let resp = match client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(60))
+        .send()
+        .await
+    {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => return json!({ "error": format!("HTTP {}", r.status()) }),
         Err(e) => return json!({ "error": e.to_string() }),
@@ -171,7 +169,12 @@ pub async fn download_track(
                 } else {
                     format!("https://{}", uri.replace("%%", "600x600"))
                 };
-                if let Ok(img_resp) = client.get(&cover_url).send().await {
+                if let Ok(img_resp) = client
+                    .get(&cover_url)
+                    .timeout(std::time::Duration::from_secs(20))
+                    .send()
+                    .await
+                {
                     if img_resp.status().is_success() {
                         if let Ok(img_bytes) = img_resp.bytes().await {
                             tag.add_frame(Picture {

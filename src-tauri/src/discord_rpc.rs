@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -12,10 +13,32 @@ use crate::store::{
     DISCORD_BUTTON_GITHUB_LABEL, GITHUB_REPO_URL,
 };
 
-const RPC_SMALL_ICON_PLAY: &str =
-    "https://raw.githubusercontent.com/izumimiamuragod-dev/YMbyMar/main/assets/rpc/play.png";
 const RPC_SMALL_ICON_PAUSE: &str =
     "https://raw.githubusercontent.com/izumimiamuragod-dev/YMbyMar/main/assets/rpc/pause.png";
+/// Uploaded Discord Developer Portal Art Asset key (`1587249275585298706`) — instant, zero-proxy fallback!
+const RPC_FALLBACK_LOGO_ASSET: &str = "ym_logo";
+
+fn rpc_log(msg: &str) {
+    let dir = crate::store::app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("rpc.log");
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > 32 * 1024)
+        .unwrap_or(false);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(truncate)
+        .append(!truncate)
+        .open(path)
+    {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -28,6 +51,13 @@ enum RpcCommand {
     Clear,
 }
 
+struct PipeHandle {
+    idx: u32,
+    tx: Sender<Option<Value>>,
+    alive: Arc<AtomicBool>,
+    last_sent_ok: Arc<AtomicBool>,
+}
+
 pub struct DiscordRpc {
     tx: Sender<RpcCommand>,
 }
@@ -37,7 +67,7 @@ impl DiscordRpc {
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("discord-rpc".into())
-            .spawn(move || run_rpc_loop(rx, store))
+            .spawn(move || run_rpc_coordinator(rx, store))
             .ok();
         Self { tx }
     }
@@ -66,23 +96,6 @@ fn clamp_discord_str(s: &str) -> String {
         return out;
     }
     trimmed.to_string()
-}
-
-fn open_discord_pipe() -> Option<File> {
-    #[cfg(windows)]
-    {
-        for i in 0..10 {
-            let path = format!(r"\\?\pipe\discord-ipc-{i}");
-            if let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) {
-                return Some(file);
-            }
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
 }
 
 fn write_packet(pipe: &mut File, opcode: u32, payload: &Value) -> std::io::Result<()> {
@@ -121,17 +134,25 @@ fn handshake(pipe: &mut File, client_id: &str) -> bool {
     if write_packet(pipe, OP_HANDSHAKE, &payload).is_err() {
         return false;
     }
-    match read_packet(pipe) {
-        Ok((OP_FRAME, val)) => val.get("evt").and_then(|e| e.as_str()) == Some("READY"),
-        Ok((OP_PING, val)) => {
-            let _ = write_packet(pipe, OP_PONG, &val);
-            true
+    for _ in 0..3 {
+        match read_packet(pipe) {
+            Ok((OP_FRAME, val)) => {
+                if val.get("evt").and_then(|e| e.as_str()) == Some("READY") {
+                    return true;
+                }
+            }
+            Ok((OP_PING, val)) => {
+                let _ = write_packet(pipe, OP_PONG, &val);
+            }
+            _ => return false,
         }
-        _ => false,
     }
+    false
 }
 
-fn send_set_activity(pipe: &mut File, activity: Option<Value>) -> std::io::Result<()> {
+/// Send SET_ACTIVITY and drain Discord's reply (prevents named-pipe buffer stalls!)
+/// Returns the `data.assets` object from Discord's ACK so we know if external images resolved.
+fn send_and_ack(pipe: &mut File, activity: Option<&Value>) -> std::io::Result<(bool, Option<Value>)> {
     let pid = std::process::id();
     let nonce = Uuid::new_v4().to_string();
     let args = match activity {
@@ -143,10 +164,292 @@ fn send_set_activity(pipe: &mut File, activity: Option<Value>) -> std::io::Resul
         "args": args,
         "nonce": nonce
     });
-    write_packet(pipe, OP_FRAME, &frame)
+    write_packet(pipe, OP_FRAME, &frame)?;
+
+    // Read frames until we see our nonce reply (handle PING frames transparently)
+    for _ in 0..4 {
+        let (op, val) = read_packet(pipe)?;
+        match op {
+            OP_PING => {
+                let _ = write_packet(pipe, OP_PONG, &val);
+            }
+            OP_CLOSE => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "Discord closed IPC",
+                ));
+            }
+            OP_FRAME => {
+                if val.get("nonce").and_then(|n| n.as_str()) == Some(nonce.as_str()) {
+                    let is_err = val.get("evt").and_then(|e| e.as_str()) == Some("ERROR");
+                    if is_err {
+                        let msg = val
+                            .get("data")
+                            .and_then(|d| d.get("message"))
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("unknown");
+                        rpc_log(&format!("SET_ACTIVITY ERROR: {msg}"));
+                        return Ok((false, None));
+                    }
+                    let assets = val
+                        .get("data")
+                        .and_then(|d| d.get("assets"))
+                        .cloned();
+                    return Ok((true, assets));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((true, None))
 }
 
-fn build_activity(state: &Value, store: &AppStore) -> Option<Value> {
+/// Dedicated isolated worker thread for ONE Discord IPC pipe (`discord-ipc-{idx}`).
+/// If this pipe hangs, stalls, or disconnects, NO other Discord pipe or coordinator thread is affected!
+fn spawn_pipe_worker(
+    idx: u32,
+    client_id: String,
+    initial_activity: Option<Value>,
+) -> PipeHandle {
+    let (tx, rx): (Sender<Option<Value>>, Receiver<Option<Value>>) = mpsc::channel();
+    let alive = Arc::new(AtomicBool::new(true));
+    let last_sent_ok = Arc::new(AtomicBool::new(false));
+    let alive_c = alive.clone();
+    let ok_c = last_sent_ok.clone();
+
+    thread::Builder::new()
+        .name(format!("discord-pipe-{idx}"))
+        .spawn(move || {
+            #[cfg(windows)]
+            let pipe_opt = {
+                let path = format!(r"\\?\pipe\discord-ipc-{idx}");
+                OpenOptions::new().read(true).write(true).open(&path).ok()
+            };
+            #[cfg(not(windows))]
+            let pipe_opt: Option<File> = None;
+
+            let Some(mut pipe) = pipe_opt else {
+                alive_c.store(false, Ordering::Release);
+                return;
+            };
+            if !handshake(&mut pipe, &client_id) {
+                rpc_log(&format!("pipe-{idx}: handshake failed"));
+                alive_c.store(false, Ordering::Release);
+                return;
+            }
+            rpc_log(&format!("pipe-{idx}: READY"));
+
+            // NEVER echo `mp:external/...` back to Discord IPC (Discord strips it on re-send!).
+            // Always send the raw HTTPS cover URL (or Developer Portal asset key `ym_logo`).
+            let mut current_activity: Option<Value> = initial_activity;
+            let mut retry_count: u8 = 0;
+            let mut next_retry_at: Option<Instant> = None;
+            let mut use_logo_fallback_once = false;
+            let mut first_tick = current_activity.is_some();
+
+            loop {
+                if first_tick {
+                    first_tick = false;
+                } else {
+                    let wait_dur = match next_retry_at {
+                        Some(at) => at.saturating_duration_since(Instant::now()),
+                        None => Duration::from_secs(30),
+                    };
+
+                    match rx.recv_timeout(wait_dur) {
+                        Ok(act) => {
+                            let mut latest = act;
+                            while let Ok(next) = rx.try_recv() {
+                                latest = next;
+                            }
+                            current_activity = latest;
+                            retry_count = 0;
+                            next_retry_at = None;
+                            use_logo_fallback_once = false;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if next_retry_at.is_some() {
+                                next_retry_at = None;
+                            } else {
+                                continue;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let _ = write_packet(&mut pipe, OP_CLOSE, &json!({}));
+                            break;
+                        }
+                    }
+                }
+
+                // Always send raw HTTPS URL (or `ym_logo` fallback only if Discord's proxy failed it)
+                let mut payload = current_activity.clone();
+                let mut sent_large_raw: Option<String> = None;
+                let mut sent_small_raw: Option<String> = None;
+                if let Some(ref mut act) = payload {
+                    if let Some(assets) = act.get_mut("assets").and_then(|a| a.as_object_mut()) {
+                        if let Some(li) = assets
+                            .get("large_image")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                        {
+                            if li.starts_with("http") {
+                                if use_logo_fallback_once {
+                                    assets.insert("large_image".to_string(), json!(RPC_FALLBACK_LOGO_ASSET));
+                                } else {
+                                    sent_large_raw = Some(li);
+                                }
+                            }
+                        }
+                        if let Some(si) = assets
+                            .get("small_image")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                        {
+                            if si.starts_with("http") {
+                                sent_small_raw = Some(si);
+                            }
+                        }
+                    }
+                }
+
+                match send_and_ack(&mut pipe, payload.as_ref()) {
+                    Ok((ack_ok, ack_assets)) => {
+                        ok_c.store(ack_ok, Ordering::Release);
+                        if !ack_ok {
+                            continue;
+                        }
+                        let mut missing_large = false;
+                        let mut missing_small = false;
+
+                        if sent_large_raw.is_some() {
+                            let has_mp = ack_assets
+                                .as_ref()
+                                .and_then(|a| a.get("large_image"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| !s.is_empty())
+                                .unwrap_or(false);
+                            if !has_mp {
+                                missing_large = true;
+                            }
+                        }
+                        if sent_small_raw.is_some() {
+                            let has_mp = ack_assets
+                                .as_ref()
+                                .and_then(|a| a.get("small_image"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| !s.is_empty())
+                                .unwrap_or(false);
+                            if !has_mp {
+                                missing_small = true;
+                            }
+                        }
+
+                        if missing_large || missing_small {
+                            rpc_log(&format!(
+                                "pipe-{idx}: missing_large={missing_large} missing_small={missing_small} retry={retry_count}"
+                            ));
+                            if retry_count < 3 {
+                                use_logo_fallback_once = missing_large && retry_count == 1;
+                                let delay_ms = match retry_count {
+                                    0 => 1400,
+                                    1 => 1000,
+                                    _ => 3000,
+                                };
+                                retry_count += 1;
+                                next_retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                            }
+                        } else {
+                            use_logo_fallback_once = false;
+                            let det = payload
+                                .as_ref()
+                                .and_then(|p| p.get("details"))
+                                .and_then(|d| d.as_str())
+                                .unwrap_or("CLEAR");
+                            let has_l = ack_assets
+                                .as_ref()
+                                .and_then(|a| a.get("large_image"))
+                                .is_some();
+                            let has_s = ack_assets
+                                .as_ref()
+                                .and_then(|a| a.get("small_image"))
+                                .is_some();
+                            rpc_log(&format!("pipe-{idx}: OK '{det}' large={has_l} small={has_s}"));
+                        }
+                    }
+                    Err(e) => {
+                        rpc_log(&format!("pipe-{idx}: IO ERR {e}"));
+                        ok_c.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+
+            alive_c.store(false, Ordering::Release);
+        })
+        .ok();
+
+    PipeHandle {
+        idx,
+        tx,
+        alive,
+        last_sent_ok,
+    }
+}
+
+fn discover_pipe_indices() -> Vec<u32> {
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        for i in 0..10u32 {
+            let path = format!(r"\\?\pipe\discord-ipc-{i}");
+            if std::path::Path::new(&path).exists() {
+                out.push(i);
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn extract_cover_uri(track: &Value) -> &str {
+    track
+        .get("coverUri")
+        .or_else(|| track.get("ogImage"))
+        .or_else(|| track.get("imageUrl"))
+        .or_else(|| {
+            track
+                .get("albums")
+                .and_then(|a| a.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|al| al.get("coverUri").or_else(|| al.get("ogImage")))
+        })
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("")
+}
+
+fn extract_track_key_and_cover(state: &Value) -> (String, String) {
+    let Some(track) = state.get("track") else {
+        return (String::new(), String::new());
+    };
+    let id = track
+        .get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| track.get("realId").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let title = track.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let cover = extract_cover_uri(track);
+    (format!("{id}::{title}"), cover.to_string())
+}
+
+fn build_activity(
+    state: &Value,
+    store: &AppStore,
+    fallback_cover: Option<&str>,
+) -> Option<Value> {
     if !store.get_bool("modSettings.discordRPC.enable", true) {
         return None;
     }
@@ -218,24 +521,31 @@ fn build_activity(state: &Value, store: &AppStore) -> Option<Value> {
         .and_then(|t| t.as_str())
         .unwrap_or("");
 
-    let cover_raw = track
-        .get("coverUri")
-        .or_else(|| track.get("imageUrl"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("");
+    let raw_from_track = Some(extract_cover_uri(track)).filter(|s| !s.is_empty());
+
+    let cover_raw = raw_from_track.or(fallback_cover).unwrap_or("");
     let large_image = if !cover_raw.is_empty() {
-        let replaced = cover_raw.replace("%%", "400x400");
+        let mut replaced = cover_raw.replace("%%", "400x400");
+        // Normalize music-avatars host to canonical avatars.yandex.net so Discord shares one proxy cache
+        replaced = replaced.replace("music-avatars.music.yandex.net", "avatars.yandex.net");
         if replaced.starts_with("http") {
-            Some(replaced)
+            replaced
         } else {
-            Some(format!("https://{replaced}"))
+            format!("https://{replaced}")
         }
     } else {
-        None
+        // Instant Developer Portal asset fallback (`ym_logo`) — cover is NEVER blank!
+        RPC_FALLBACK_LOGO_ASSET.to_string()
     };
+
+    let status_display_type = store
+        .get("modSettings.discordRPC.statusDisplayType")
+        .as_u64()
+        .unwrap_or(0);
 
     let mut activity = json!({
         "type": 2, // Listening to
+        "status_display_type": status_display_type,
         "details": clamp_discord_str(&title),
         "state": if artists.is_empty() { Value::Null } else { json!(clamp_discord_str(&artists)) },
         "instance": false
@@ -243,26 +553,27 @@ fn build_activity(state: &Value, store: &AppStore) -> Option<Value> {
 
     if let Some(obj) = activity.as_object_mut() {
         let mut assets = serde_json::Map::new();
-        if let Some(img) = large_image {
-            assets.insert("large_image".to_string(), json!(img));
-        }
-        if show_album && !album_title.is_empty() && album_title != title {
-            assets.insert("large_text".to_string(), json!(clamp_discord_str(album_title)));
-        }
+        assets.insert("large_image".to_string(), json!(large_image));
+        let large_text = if show_album && !album_title.is_empty() && album_title != title {
+            album_title
+        } else {
+            "Яндекс Музыка by:Maryf"
+        };
+        assets.insert("large_text".to_string(), json!(clamp_discord_str(large_text)));
+
         if show_small_icon {
-            let (icon_url, text) = if is_playing {
-                (RPC_SMALL_ICON_PLAY, "Играет • by:Maryf")
+            // Instant uploaded Developer Portal asset (`ym_logo`) when playing — ZERO cold-proxy drops!
+            // Uses `play.png` / `pause.png` only as tooltip differentiation if needed, or `ym_logo` directly.
+            let (icon_key, text) = if is_playing {
+                (RPC_FALLBACK_LOGO_ASSET, "Играет • by:Maryf")
             } else {
                 (RPC_SMALL_ICON_PAUSE, "Пауза • by:Maryf")
             };
-            assets.insert("small_image".to_string(), json!(icon_url));
+            assets.insert("small_image".to_string(), json!(icon_key));
             assets.insert("small_text".to_string(), json!(text));
         }
-        if !assets.is_empty() {
-            obj.insert("assets".to_string(), Value::Object(assets));
-        }
+        obj.insert("assets".to_string(), Value::Object(assets));
 
-        // Progress timestamps when playing
         if is_playing {
             let is_generative = track
                 .get("id")
@@ -291,7 +602,6 @@ fn build_activity(state: &Value, store: &AppStore) -> Option<Value> {
             obj.insert("timestamps".to_string(), Value::Object(ts));
         }
 
-        // Maryf custom Discord buttons (max 2 allowed by Discord)
         if show_buttons {
             let mut buttons = Vec::with_capacity(2);
             if show_author_btn {
@@ -315,39 +625,54 @@ fn build_activity(state: &Value, store: &AppStore) -> Option<Value> {
     Some(activity)
 }
 
-fn activity_signature(act: &Option<Value>) -> String {
-    match act {
-        None => "NONE".to_string(),
-        Some(v) => {
-            let mut clone = v.clone();
-            if let Some(obj) = clone.as_object_mut() {
-                if let Some(ts) = obj.get_mut("timestamps").and_then(|t| t.as_object_mut()) {
-                    // Bucket timestamps to 4s windows to avoid spamming Discord RPC
-                    if let Some(s) = ts.get("start").and_then(|x| x.as_i64()) {
-                        ts.insert("start".to_string(), json!(s / 4));
-                    }
-                    if let Some(e) = ts.get("end").and_then(|x| x.as_i64()) {
-                        ts.insert("end".to_string(), json!(e / 4));
-                    }
+/// Compare two activities ignoring tiny timestamp drift (< 5s).
+/// Prevents re-sending SET_ACTIVITY every 4 seconds during steady playback (which made Discord blink/drop covers)!
+fn should_resend(prev: &Option<Value>, next: &Option<Value>) -> bool {
+    match (prev, next) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a), Some(b)) => {
+            if a.get("details") != b.get("details")
+                || a.get("state") != b.get("state")
+                || a.get("type") != b.get("type")
+                || a.get("status_display_type") != b.get("status_display_type")
+                || a.get("assets") != b.get("assets")
+                || a.get("buttons") != b.get("buttons")
+            {
+                return true;
+            }
+            let ts_a = a.get("timestamps");
+            let ts_b = b.get("timestamps");
+            match (ts_a, ts_b) {
+                (None, None) => false,
+                (Some(_), None) | (None, Some(_)) => true,
+                (Some(ta), Some(tb)) => {
+                    let sa = ta.get("start").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let sb = tb.get("start").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ea = ta.get("end").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let eb = tb.get("end").and_then(|v| v.as_i64()).unwrap_or(0);
+                    (sa - sb).abs() > 15 || (ea - eb).abs() > 15
                 }
             }
-            serde_json::to_string(&clone).unwrap_or_default()
         }
     }
 }
 
-fn run_rpc_loop(rx: Receiver<RpcCommand>, store: Arc<AppStore>) {
-    let mut pipe: Option<File> = None;
+fn run_rpc_coordinator(rx: Receiver<RpcCommand>, store: Arc<AppStore>) {
+    let mut workers: Vec<PipeHandle> = Vec::new();
     let mut last_state: Option<Value> = None;
-    let mut last_sig = String::new();
-    let mut last_send = Instant::now() - Duration::from_secs(10);
-    let mut last_reconnect_try = Instant::now() - Duration::from_secs(60);
+    let mut last_activity: Option<Value> = None;
+    let mut last_good_cover: Option<(String, String)> = None;
+    let mut last_sent_track_key = String::new();
+    let mut last_sent_cover = String::new();
+    let mut pending_track_key = String::new();
+    let mut pending_track_since: Option<Instant> = None;
     let mut paused_since: Option<Instant> = None;
+    let mut last_scan = Instant::now() - Duration::from_secs(60);
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(1200)) {
+        match rx.recv_timeout(Duration::from_millis(300)) {
             Ok(RpcCommand::Update(st)) => {
-                // Drain queued updates to keep only the freshest state
                 let mut latest = st;
                 let mut cleared = false;
                 while let Ok(next) = rx.try_recv() {
@@ -359,12 +684,12 @@ fn run_rpc_loop(rx: Receiver<RpcCommand>, store: Arc<AppStore>) {
                 if cleared {
                     last_state = None;
                     paused_since = None;
-                    if let Some(ref mut p) = pipe {
-                        if send_set_activity(p, None).is_err() {
-                            pipe = None;
-                        }
+                    pending_track_since = None;
+                    pending_track_key.clear();
+                    last_activity = None;
+                    for w in &workers {
+                        let _ = w.tx.send(None);
                     }
-                    last_sig.clear();
                     continue;
                 }
                 let is_playing = latest
@@ -377,27 +702,47 @@ fn run_rpc_loop(rx: Receiver<RpcCommand>, store: Arc<AppStore>) {
                 } else if paused_since.is_none() {
                     paused_since = Some(Instant::now());
                 }
+
+                let (tk, cover) = extract_track_key_and_cover(&latest);
+                if !tk.is_empty() && !cover.is_empty() {
+                    last_good_cover = Some((tk.clone(), cover));
+                }
+                if !tk.is_empty() && tk != last_sent_track_key && tk != pending_track_key {
+                    pending_track_key = tk;
+                    pending_track_since = Some(Instant::now());
+                }
                 last_state = Some(latest);
             }
             Ok(RpcCommand::Clear) => {
                 last_state = None;
                 paused_since = None;
-                if let Some(ref mut p) = pipe {
-                    let _ = send_set_activity(p, None);
+                pending_track_since = None;
+                pending_track_key.clear();
+                last_activity = None;
+                for w in &workers {
+                    let _ = w.tx.send(None);
                 }
-                last_sig.clear();
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(ref mut p) = pipe {
-                    let _ = write_packet(p, OP_CLOSE, &json!({}));
-                }
+                workers.clear();
                 return;
             }
         }
 
-        // Check AFK pause timeout
+        // Prune any dead pipe workers (never blocks!)
+        workers.retain(|w| w.alive.load(Ordering::Acquire));
+
+        let enabled = store.get_bool("modSettings.discordRPC.enable", true);
+        if !enabled {
+            for w in workers.drain(..) {
+                let _ = w.tx.send(None);
+            }
+            last_activity = None;
+            continue;
+        }
+
         let afk_min = store
             .get("modSettings.discordRPC.afkTimeout")
             .as_u64()
@@ -406,59 +751,71 @@ fn run_rpc_loop(rx: Receiver<RpcCommand>, store: Arc<AppStore>) {
             .map(|t| afk_min == 0 || t.elapsed() >= Duration::from_secs(afk_min * 60))
             .unwrap_or(false);
 
-        if !store.get_bool("modSettings.discordRPC.enable", true) {
-            if let Some(ref mut p) = pipe {
-                let _ = send_set_activity(p, None);
-                let _ = write_packet(p, OP_CLOSE, &json!({}));
-            }
-            pipe = None;
-            last_sig.clear();
-            continue;
-        }
-
-        // Reconnect lazily if we have a track and pipe is down
-        let reconnect_sec = store
-            .get("modSettings.discordRPC.reconnectInterval")
-            .as_u64()
-            .unwrap_or(15)
-            .max(5);
-        if pipe.is_none()
-            && last_state.is_some()
-            && !afk_expired
-            && last_reconnect_try.elapsed() >= Duration::from_secs(reconnect_sec)
-        {
-            last_reconnect_try = Instant::now();
-            if let Some(mut new_pipe) = open_discord_pipe() {
-                let client_id = store
-                    .get_str("modSettings.discordRPC.applicationIDForRPC")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| DISCORD_APP_ID.to_string());
-                if handshake(&mut new_pipe, &client_id) {
-                    pipe = Some(new_pipe);
-                    last_sig.clear();
+        // Hold rapid track switches briefly so stale coverUri from the previous track settles
+        if let (Some(st), Some(since)) = (&last_state, pending_track_since) {
+            if !afk_expired {
+                let (tk, cover) = extract_track_key_and_cover(st);
+                if tk != last_sent_track_key && !last_sent_track_key.is_empty() {
+                    let cover_still_stale =
+                        !cover.is_empty() && !last_sent_cover.is_empty() && cover == last_sent_cover;
+                    let wait_ms = if cover_still_stale { 1100 } else { 400 };
+                    if since.elapsed() < Duration::from_millis(wait_ms) {
+                        continue;
+                    }
                 }
             }
         }
 
-        let Some(ref mut active_pipe) = pipe else {
-            continue;
-        };
+        let fallback_cover = last_state.as_ref().and_then(|st| {
+            let (tk, _) = extract_track_key_and_cover(st);
+            last_good_cover
+                .as_ref()
+                .filter(|(gtk, _)| !tk.is_empty() && gtk == &tk)
+                .map(|(_, c)| c.as_str())
+        });
 
         let activity = if afk_expired {
             None
         } else {
-            last_state.as_ref().and_then(|s| build_activity(s, &store))
+            last_state
+                .as_ref()
+                .and_then(|s| build_activity(s, &store, fallback_cover))
         };
 
-        let sig = activity_signature(&activity);
-        if sig != last_sig && last_send.elapsed() >= Duration::from_millis(1800) {
-            if send_set_activity(active_pipe, activity).is_ok() {
-                last_sig = sig;
-                last_send = Instant::now();
-            } else {
-                pipe = None;
-                last_sig.clear();
+        // Auto-discover & reconnect ALL open Discord IPC pipes (3s when empty, 5s otherwise!)
+        let scan_interval = if workers.is_empty() { 3 } else { 5 };
+        if last_state.is_some() && !afk_expired && last_scan.elapsed() >= Duration::from_secs(scan_interval) {
+            last_scan = Instant::now();
+            let client_id = store
+                .get_str("modSettings.discordRPC.applicationIDForRPC")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DISCORD_APP_ID.to_string());
+            for idx in discover_pipe_indices() {
+                if workers.iter().any(|w| w.idx == idx) {
+                    continue;
+                }
+                workers.push(spawn_pipe_worker(idx, client_id.clone(), activity.clone()));
             }
         }
+
+        if should_resend(&last_activity, &activity) {
+            for w in &workers {
+                let _ = w.tx.send(activity.clone());
+            }
+            last_activity = activity;
+            pending_track_since = None;
+            if let Some(ref st) = last_state {
+                let (tk, cover) = extract_track_key_and_cover(st);
+                last_sent_track_key = tk;
+                if !cover.is_empty() {
+                    last_sent_cover = cover;
+                }
+            } else {
+                last_sent_track_key.clear();
+                last_sent_cover.clear();
+            }
+        }
+        // Keep field read so compiler knows we track health cleanly
+        let _any_ok = workers.iter().any(|w| w.last_sent_ok.load(Ordering::Acquire));
     }
 }

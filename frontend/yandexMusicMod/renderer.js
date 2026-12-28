@@ -24327,7 +24327,7 @@
         if (this.C) return;
         (Ms.info("starting..."),
           this.ne(),
-          (this.se = setInterval(this.oe.bind(this), this.flushIntervalMilliseconds)));
+          (this.se = null));
       } else {
         var t2, i2;
         (clearInterval(null !== (t2 = this.se) && void 0 !== t2 ? t2 : void 0),
@@ -48426,11 +48426,8 @@ Defaulting to \`null\`.`;
     }
   }
   
-  // Send track info every 2 seconds
-  setInterval(sendTrackInfoToMain, 2000);
-  
-  // Send initial track info
-  setTimeout(sendTrackInfoToMain, 1000);
+  // Disabled legacy TRACK_INFO polling (handled natively via PLAYER_STATE in Rust)
+  void sendTrackInfoToMain;
   function injectLyricsStyles() {
     if (document.getElementById("lrclib-styles")) return;
     const style = document.createElement("style");
@@ -48538,6 +48535,7 @@ Defaulting to \`null\`.`;
   function watchSnowSettings() {
     if (snowEffectInterval) clearInterval(snowEffectInterval);
     snowEffectInterval = setInterval(() => {
+      if (document.hidden || window.__MARYF_ANIM_PAUSED__) return;
       if (window.modPlayerSettings) {
         const settings = window.modPlayerSettings.get();
         const snowEnabled = settings && settings.snowEffect === true;
@@ -48550,7 +48548,7 @@ Defaulting to \`null\`.`;
           removeSnowEffect();
         }
       }
-    }, 1000);
+    }, 4000);
   }
   
   // Initialize snow effect
@@ -48599,13 +48597,15 @@ Defaulting to \`null\`.`;
   function watchLyricsBlurSettings() {
     if (lyricsBlurInterval) clearInterval(lyricsBlurInterval);
     lyricsBlurInterval = setInterval(() => {
+      if (document.hidden || window.__MARYF_ANIM_PAUSED__) return;
       if (window.modPlayerSettings) {
         const settings = window.modPlayerSettings.get();
         const blurEnabled = settings && settings.lyricsBlurredBackground === true;
+        if (!blurEnabled) return;
         const fullscreenModal = document.querySelector('[data-test-id="FULLSCREEN_PLAYER_MODAL"]');
         const lyricsVisible = document.querySelector('[data-test-id="SYNC_LYRICS_CONTENT"]')?.offsetParent !== null;
         
-        if (blurEnabled && fullscreenModal) {
+        if (fullscreenModal) {
           if (!document.getElementById("lyrics-blur-styles")) {
             injectLyricsBlurStyles();
           }
@@ -48615,11 +48615,9 @@ Defaulting to \`null\`.`;
           } else {
             toggleLyricsBlurBackground(false);
           }
-        } else if (fullscreenModal) {
-          toggleLyricsBlurBackground(false);
         }
       }
-    }, 500);
+    }, 1500);
   }
   
   // Initialize lyrics blur effect
@@ -49409,23 +49407,22 @@ Defaulting to \`null\`.`;
       // ИДЕАЛЬНАЯ синхронизация - обновление каждые 50ms (20 FPS)
       updateInterval = setInterval(() => {
         try {
-          // Дополнительная проверка перед вызовом
+          if (document.hidden || window.__MARYF_ANIM_PAUSED__) return;
           if (!document || !document.body || document.readyState === 'loading') {
             return;
           }
+          if (!document.querySelector('[data-test-id="SYNC_LYRICS_CONTENT"]')) return;
           replaceLyrics();
         } catch (e) {
           console.error("[LyricsReplacer] Error in interval:", e);
-          // При критической ошибке делаем паузу, но не останавливаем полностью
           if (e.name === 'NotFoundError' && e.message.includes('removeChild')) {
             console.warn("[LyricsReplacer] DOM manipulation error, continuing...");
           } else {
-            // Только при других критических ошибках останавливаем
             console.error("[LyricsReplacer] Critical error, stopping replacer");
             stopLyricsReplacer();
           }
         }
-      }, 50);
+      }, 250);
       console.log("[LyricsReplacer] ✅ Запущен с идеальной синхронизацией (50ms)");
     } catch (e) {
       console.error("[LyricsReplacer] Error starting replacer:", e);
@@ -49550,13 +49547,11 @@ Defaulting to \`null\`.`;
         injectHideStyles();
         setupObserver();
         hideDownloadButton();
-        setInterval(hideDownloadButton, 2e3);
       });
     } else {
       injectHideStyles();
       setupObserver();
       hideDownloadButton();
-      setInterval(hideDownloadButton, 2e3);
     }
   }
   init$1();
@@ -49716,11 +49711,11 @@ Defaulting to \`null\`.`;
   }
   function setupTrackPolling() {
     setInterval(() => {
-      if (!miniPlayerOpen) return;
+      if (!miniPlayerOpen || document.hidden) return;
       const trackInfo = getTrackInfoExtended();
       if (!trackInfo) return;
       updateMediaSession(trackInfo); // Обновляем Media Session (miniplayer получает полный PLAYER_STATE из Rust!)
-    }, 1e3);
+    }, 2500);
   }
   function setupMiniPlayerActionListener() {
     window.yandexMusicMod?.onMiniPlayerAction?.((action) => {
@@ -49879,11 +49874,12 @@ Defaulting to \`null\`.`;
   function init() {
     console.log("[MiniPlayer] Initializing...");
     setInterval(() => {
+      if (document.hidden || window.__MARYF_ANIM_PAUSED__) return;
       const playerBar = document.querySelector('[data-test-id="PLAYERBAR_DESKTOP"]');
       if (playerBar && !document.querySelector('[data-test-id="MINI_PLAYER_BUTTON"]')) {
         createMiniPlayerButton();
       }
-    }, 2e3);
+    }, 5000);
     const checkPlayer = setInterval(() => {
       const playerBar = document.querySelector('[data-test-id="PLAYERBAR_DESKTOP"]');
       if (playerBar) {

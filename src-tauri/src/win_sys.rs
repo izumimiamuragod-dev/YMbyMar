@@ -224,3 +224,127 @@ pub fn disable_native_context_menu(window: &tauri::WebviewWindow) {
 
 #[cfg(not(windows))]
 pub fn disable_native_context_menu(_window: &tauri::WebviewWindow) {}
+
+/// Smart visibility/occlusion/fullscreen detector for pausing heavy WebGL wave animation:
+/// Returns `true` (pause animation) ONLY when the main window is:
+///   1) hidden in tray (`!IsWindowVisible`),
+///   2) minimized (`IsIconic`),
+///   3) under a fullscreen app (`SHQueryUserNotificationState` OR foreground window covering monitor), OR
+///   4) completely covered/occluded by other windows (3x3 sample grid via `WindowFromPoint`).
+#[cfg(windows)]
+pub fn should_pause_animation(window: &tauri::WebviewWindow) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, WindowFromPoint, GA_ROOT,
+    };
+
+    let Ok(raw_hwnd) = window.hwnd() else {
+        return false;
+    };
+    let hwnd = raw_hwnd.0 as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+
+    unsafe {
+        // 1) Hidden in tray
+        if IsWindowVisible(hwnd) == 0 {
+            return true;
+        }
+        // 2) Minimized
+        if IsIconic(hwnd) != 0 {
+            return true;
+        }
+
+        // 3a) OS fullscreen/presentation mode (games, exclusive video, presentation)
+        let mut quns = 0i32;
+        if SHQueryUserNotificationState(&mut quns) == 0
+            && (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE)
+        {
+            // Only pause if WE are not the foreground fullscreen app
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && GetAncestor(fg, GA_ROOT) != hwnd {
+                return true;
+            }
+        }
+
+        let mut our_rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut our_rect) == 0 {
+            return false;
+        }
+        let w = our_rect.right - our_rect.left;
+        let h = our_rect.bottom - our_rect.top;
+        if w <= 10 || h <= 10 {
+            return true;
+        }
+
+        // 3b) Borderless fullscreen window from another process covering our monitor
+        let fg = GetForegroundWindow();
+        if !fg.is_null() {
+            let fg_root = GetAncestor(fg, GA_ROOT);
+            if !fg_root.is_null() && fg_root != hwnd {
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg_root, &mut fg_pid);
+                if fg_pid != std::process::id() {
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let fg_mon = MonitorFromWindow(fg_root, MONITOR_DEFAULTTONEAREST);
+                    if !mon.is_null() && mon == fg_mon {
+                        let mut mi: MONITORINFO = std::mem::zeroed();
+                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                        let mut fg_rect: RECT = std::mem::zeroed();
+                        if GetMonitorInfoW(mon, &mut mi) != 0
+                            && GetWindowRect(fg_root, &mut fg_rect) != 0
+                        {
+                            let mr = mi.rcMonitor;
+                            if fg_rect.left <= mr.left + 2
+                                && fg_rect.top <= mr.top + 2
+                                && fg_rect.right >= mr.right - 2
+                                && fg_rect.bottom >= mr.bottom - 2
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4) Occlusion check: sample a 3x3 grid inside our window.
+        // If even ONE sample point shows our window (or any window owned by our PID), keep animation active!
+        let my_pid = std::process::id();
+        let fracs = [0.18f32, 0.50f32, 0.82f32];
+        for &fx in &fracs {
+            for &fy in &fracs {
+                let pt = POINT {
+                    x: our_rect.left + ((w as f32) * fx) as i32,
+                    y: our_rect.top + ((h as f32) * fy) as i32,
+                };
+                let hit = WindowFromPoint(pt);
+                if !hit.is_null() {
+                    let root = GetAncestor(hit, GA_ROOT);
+                    if root == hwnd {
+                        return false;
+                    }
+                    let mut hit_pid = 0u32;
+                    GetWindowThreadProcessId(root, &mut hit_pid);
+                    if hit_pid == my_pid {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn should_pause_animation(_window: &tauri::WebviewWindow) -> bool {
+    false
+}

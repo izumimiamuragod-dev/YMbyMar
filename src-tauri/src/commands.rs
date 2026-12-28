@@ -139,9 +139,11 @@ pub fn window_action(app: AppHandle, state: tauri::State<'_, AppState>, action: 
             }
         }
         "close" => {
+            state.store.flush_if_dirty();
             if state.store.get_bool("modSettings.window.toTray", true) {
                 let _ = win.hide();
                 let _ = app.emit("window-visibility-changed", false);
+                let _ = app.emit_to("main", "window-animation-active", false);
                 win_sys::trim_app_memory();
             } else {
                 app.exit(0);
@@ -152,8 +154,10 @@ pub fn window_action(app: AppHandle, state: tauri::State<'_, AppState>, action: 
             let _ = win.unminimize();
             let _ = win.set_focus();
             let _ = app.emit("window-visibility-changed", true);
+            let _ = app.emit_to("main", "window-animation-active", true);
         }
         "quit" => {
+            state.store.flush_if_dirty();
             state.rpc.clear();
             app.exit(0);
         }
@@ -263,11 +267,13 @@ pub fn player_state_update(
         let _ = app.emit_to("miniplayer", "miniplayer-state", &merged);
     }
 
-    // Update Last.fm scrobbler in background
-    let scrobbler = state.scrobbler.clone();
-    tauri::async_runtime::spawn(async move {
-        scrobbler.update_from_player_state(&merged).await;
-    });
+    // Update Last.fm scrobbler in background ONLY when there's real work to send
+    if state.scrobbler.needs_update(&merged) {
+        let scrobbler = state.scrobbler.clone();
+        tauri::async_runtime::spawn(async move {
+            scrobbler.update_from_player_state(&merged).await;
+        });
+    }
 }
 
 #[tauri::command]
@@ -411,7 +417,7 @@ pub async fn open_miniplayer(
     .background_color(tauri::window::Color(20, 20, 20, 255))
     .always_on_top(always_on_top)
     .data_directory(data_dir)
-    .initialization_script(include_str!("shim.js"))
+    .initialization_script(include_str!("miniplayer_shim.js"))
     .additional_browser_args(crate::WEBVIEW2_OPT_ARGS)
     .build()
     .map_err(|e| e.to_string())?;
@@ -471,8 +477,8 @@ pub async fn open_miniplayer(
                 let scale = win_for_mp.scale_factor().unwrap_or(1.0).max(0.5);
                 let lw = (size.width as f64 / scale).round().max(275.0) as u32;
                 let lh = (size.height as f64 / scale).round().max(200.0) as u32;
-                store_for_mp.set("modSettings.miniplayer.window.width", json!(lw));
-                store_for_mp.set("modSettings.miniplayer.window.height", json!(lh));
+                store_for_mp.set_debounced("modSettings.miniplayer.window.width", json!(lw));
+                store_for_mp.set_debounced("modSettings.miniplayer.window.height", json!(lh));
             }
         }
         _ => {}
@@ -760,17 +766,15 @@ pub fn get_worker_source(name: String) -> String {
 }
 
 /// CORS-free HTTP proxy via Rust reqwest (NO local TCP port, respects system proxy automatically).
-/// Allows Yandex Music API, PulseSync, Last.fm, and LRCLib to work cleanly from http://tauri.localhost
-/// WITHOUT needing --disable-web-security (which breaks Tauri IPC Origin checks!).
+/// Returns raw binary `tauri::ipc::Response`: `[u32_le header_len][UTF-8 JSON meta][raw body bytes]`.
+/// Eliminates base64 (+33% IPC bloat) and JS `atob()` decoding completely!
 #[tauri::command]
 pub async fn http_fetch(
     url: String,
     method: Option<String>,
     headers: Option<std::collections::HashMap<String, String>>,
-    body_base64: Option<String>,
-) -> Result<Value, String> {
-    use base64::Engine;
-
+    body_bytes: Option<Vec<u8>>,
+) -> Result<tauri::ipc::Response, String> {
     let parsed = reqwest::Url::parse(&url).map_err(|e| format!("Bad URL: {e}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
@@ -781,16 +785,11 @@ pub async fn http_fetch(
     let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
         .map_err(|e| format!("Bad method: {e}"))?;
 
-    static HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::limited(6))
-            .build()
-            .unwrap_or_default()
-    });
+    let client = crate::store::shared_http_client();
 
-    let mut req = client.request(req_method, parsed.clone());
+    let mut req = client
+        .request(req_method, parsed.clone())
+        .timeout(std::time::Duration::from_secs(20));
     let host = parsed.host_str().unwrap_or("");
     let is_yandex = host.ends_with(".yandex.net")
         || host.ends_with(".yandex.ru")
@@ -819,11 +818,8 @@ pub async fn http_fetch(
             .header("Referer", "https://music.yandex.ru/");
     }
 
-    if let Some(b64) = body_base64 {
-        if !b64.is_empty() {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .map_err(|e| format!("Bad body base64: {e}"))?;
+    if let Some(bytes) = body_bytes {
+        if !bytes.is_empty() {
             req = req.body(bytes);
         }
     }
@@ -844,13 +840,18 @@ pub async fn http_fetch(
     }
 
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-
-    Ok(json!({
+    let meta = serde_json::to_vec(&json!({
         "status": status,
         "statusText": status_text,
         "headers": Value::Object(out_headers),
-        "bodyBase64": b64,
         "url": url
     }))
+    .unwrap_or_default();
+
+    let mut packet = Vec::with_capacity(4 + meta.len() + bytes.len());
+    packet.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    packet.extend_from_slice(&meta);
+    packet.extend_from_slice(&bytes);
+
+    Ok(tauri::ipc::Response::new(packet))
 }
