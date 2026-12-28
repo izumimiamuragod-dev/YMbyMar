@@ -35,12 +35,11 @@ pub(crate) const WEBVIEW2_OPT_ARGS: &str = concat!(
     "--disable-metrics ",
     "--disable-metrics-reporting ",
     "--disable-domain-reliability ",
-    "--disable-features=msEdgeSidebarV2,msHubApps,msTrackingPrevention,msPdfOOUI,AutofillServerCommunication,OptimizationGuideModelDownloading,PrivacySandboxSettings4,HeavyAdIntervention,InterestFeedContentSuggestions,PasswordLeakDetection,CalculateNativeWinOcclusion,Translate,OptimizationHints,MediaRouter,SpareRendererForSitePerProcess,BackForwardCache ",
+    "--disable-features=msEdgeSidebarV2,msHubApps,msTrackingPrevention,AutofillServerCommunication,OptimizationGuideModelDownloading,InterestFeedContentSuggestions,PasswordLeakDetection,Translate,MediaRouter ",
     "--no-default-browser-check ",
     "--no-first-run ",
     "--disk-cache-size=67108864 ",
     "--media-cache-size=67108864 ",
-    "--js-flags=--max-old-space-size=384 ",
     "--autoplay-policy=no-user-gesture-required"
 );
 
@@ -360,8 +359,9 @@ pub fn run() {
             })
             .build()?;
 
-            // Always open main window dead-center on screen
+            // Always open main window dead-center on screen & disable native right-click system menu
             let _ = win.center();
+            win_sys::disable_native_context_menu(&win);
 
             if (zoom - 1.0).abs() > 0.01 {
                 let _ = win.set_zoom(zoom);

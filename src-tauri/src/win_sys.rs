@@ -168,3 +168,59 @@ pub fn default_download_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("YandexMusicByMaryf")
 }
+
+/// Suppress Win32 native right-click system menu (`WM_NCRBUTTONDOWN`, `WM_NCRBUTTONUP`,
+/// `WM_CONTEXTMENU`) on frameless Tauri windows so NO right-click menu ever appears.
+#[cfg(windows)]
+pub fn disable_native_context_menu(window: &tauri::WebviewWindow) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, WM_CONTEXTMENU, WM_NCRBUTTONDOWN,
+        WM_NCRBUTTONUP,
+    };
+
+    type WndProc = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>;
+    static ORIG_PROCS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+
+    unsafe extern "system" fn subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCRBUTTONDOWN || msg == WM_NCRBUTTONUP || msg == WM_CONTEXTMENU {
+            return 0;
+        }
+        let orig_ptr = ORIG_PROCS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|map| map.get(&(hwnd as isize)).copied())
+            .unwrap_or(0);
+        if orig_ptr != 0 {
+            let orig: WndProc = std::mem::transmute(orig_ptr);
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        } else {
+            0
+        }
+    }
+
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = raw_hwnd.0 as HWND;
+        let map = ORIG_PROCS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = map.lock() {
+            if !guard.contains_key(&(hwnd as isize)) {
+                let prev = unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as *const () as isize)
+                };
+                if prev != 0 {
+                    guard.insert(hwnd as isize, prev);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn disable_native_context_menu(_window: &tauri::WebviewWindow) {}

@@ -415,6 +415,7 @@ pub async fn open_miniplayer(
     .additional_browser_args(crate::WEBVIEW2_OPT_ARGS)
     .build()
     .map_err(|e| e.to_string())?;
+    win_sys::disable_native_context_menu(&win);
 
     // Ignore legacy flat mod payloads ({ title, artist, cover }) so they never wipe real `track` state
     let initial_state = if let Some(info) = track_info.filter(|v| v.get("track").map(|t| t.is_object()).unwrap_or(false)) {

@@ -11,11 +11,20 @@
   if (window.__YM_MARYF_SHIM_READY__) return;
   window.__YM_MARYF_SHIM_READY__ = true;
 
-  // Disable WebView2 right-click context menu EVERYWHERE (main window & miniplayer)
+  // Disable WebView2 & DOM right-click context menu EVERYWHERE (main window & miniplayer)
   window.addEventListener(
     "contextmenu",
     (e) => {
       e.preventDefault();
+      e.stopPropagation();
+    },
+    true
+  );
+  document.addEventListener(
+    "contextmenu",
+    (e) => {
+      e.preventDefault();
+      e.stopPropagation();
     },
     true
   );
