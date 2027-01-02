@@ -30,23 +30,31 @@ pub(crate) const WEBVIEW2_OPT_ARGS: &str = concat!(
     "--disable-component-update ",
     "--disable-sync ",
     "--disable-default-apps ",
+    "--disable-extensions ",
+    "--disable-plugins-discovery ",
     "--disable-breakpad ",
     "--disable-crash-reporter ",
     "--disable-metrics ",
     "--disable-metrics-reporting ",
     "--disable-domain-reliability ",
-    "--disable-features=msEdgeSidebarV2,msHubApps,msTrackingPrevention,AutofillServerCommunication,OptimizationGuideModelDownloading,InterestFeedContentSuggestions,PasswordLeakDetection,Translate,MediaRouter ",
+    "--disable-notifications ",
+    "--disable-speech-api ",
+    "--disable-logging ",
+    "--disable-features=msEdgeSidebarV2,msHubApps,msTrackingPrevention,AutofillServerCommunication,OptimizationGuideModelDownloading,OptimizationHints,InterestFeedContentSuggestions,PasswordLeakDetection,Translate,MediaRouter,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,CalculateNativeWinOcclusion,BrowsingTopics,PrivacySandboxSettings4,InterestGroupStorage,Fledge,WebGPUService,msPdfOOPIF ",
+    "--js-flags=--optimize-for-size ",
+    "--renderer-process-limit=2 ",
     "--no-default-browser-check ",
     "--no-first-run ",
-    "--disk-cache-size=67108864 ",
-    "--media-cache-size=67108864 ",
+    "--disk-cache-size=33554432 ",
+    "--media-cache-size=33554432 ",
     "--autoplay-policy=no-user-gesture-required"
 );
 
 #[cfg(debug_assertions)]
 pub(crate) const WEBVIEW2_OPT_ARGS: &str = concat!(
     "--remote-debugging-port=9229 ",
-    "--disable-features=msTrackingPrevention ",
+    "--disable-features=msTrackingPrevention,SpareRendererForSitePerProcess,BackForwardCache,Prerender2,BrowsingTopics,PrivacySandboxSettings4,InterestGroupStorage,Fledge,WebGPUService,msPdfOOPIF ",
+    "--js-flags=--optimize-for-size ",
     "--autoplay-policy=no-user-gesture-required"
 );
 
@@ -78,6 +86,7 @@ pub fn run() {
     let scrobbler = Arc::new(LastFmScrobbler::new(store.clone()));
 
     let anim_active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let low_mem_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let app_state = AppState {
         store: store.clone(),
         rpc: rpc.clone(),
@@ -408,6 +417,7 @@ pub fn run() {
             let app_for_ev = app.handle().clone();
             let win_for_ev = win.clone();
             let anim_flag_ev = anim_active_flag.clone();
+            let low_mem_ev = low_mem_flag.clone();
             win.on_window_event(move |event| match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     store_for_ev.flush_if_dirty();
@@ -417,6 +427,9 @@ pub fn run() {
                         anim_flag_ev.store(false, std::sync::atomic::Ordering::Release);
                         let _ = app_for_ev.emit("window-visibility-changed", false);
                         let _ = app_for_ev.emit_to("main", "window-animation-active", false);
+                        if !low_mem_ev.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            win_sys::set_webview_low_memory(&win_for_ev, true);
+                        }
                         win_sys::trim_app_memory();
                     }
                 }
@@ -439,10 +452,15 @@ pub fn run() {
                 }
                 tauri::WindowEvent::Focused(focused) => {
                     let _ = app_for_ev.emit("window-focus-changed", *focused);
-                    // Resume wave INSTANTLY (0ms cooldown!) when user focuses the window
-                    if *focused && !anim_flag_ev.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        let _ = app_for_ev.emit_to("main", "window-animation-active", true);
-                        let _ = app_for_ev.emit("window-visibility-changed", true);
+                    // Resume wave & normal memory target INSTANTLY (0ms cooldown!) when user focuses the window
+                    if *focused {
+                        if low_mem_ev.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            win_sys::set_webview_low_memory(&win_for_ev, false);
+                        }
+                        if !anim_flag_ev.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            let _ = app_for_ev.emit_to("main", "window-animation-active", true);
+                            let _ = app_for_ev.emit("window-visibility-changed", true);
+                        }
                     }
                 }
                 _ => {}
@@ -467,18 +485,28 @@ pub fn run() {
             // Emits `window-animation-active` ONLY on transitions (zero IPC spam!).
             let app_for_anim = app.handle().clone();
             let anim_flag_poll = anim_active_flag.clone();
+            let low_mem_poll = low_mem_flag.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 loop {
-                    let should_pause = app_for_anim
+                    let (should_pause, is_hidden_or_min) = app_for_anim
                         .get_webview_window("main")
-                        .map(|w| win_sys::should_pause_animation(&w))
-                        .unwrap_or(true);
+                        .map(|w| {
+                            let hidden = !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false);
+                            (win_sys::should_pause_animation(&w), hidden)
+                        })
+                        .unwrap_or((true, true));
                     let active = !should_pause;
                     let prev = anim_flag_poll.swap(active, std::sync::atomic::Ordering::AcqRel);
                     if active != prev {
                         let _ = app_for_anim.emit_to("main", "window-animation-active", active);
                         let _ = app_for_anim.emit("window-visibility-changed", active);
+                    }
+                    let prev_low = low_mem_poll.swap(is_hidden_or_min, std::sync::atomic::Ordering::AcqRel);
+                    if is_hidden_or_min != prev_low {
+                        if let Some(w) = app_for_anim.get_webview_window("main") {
+                            win_sys::set_webview_low_memory(&w, is_hidden_or_min);
+                        }
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(180)).await;
                 }
@@ -494,16 +522,16 @@ pub fn run() {
                 }
             });
 
-            // --- Automatic memory trimming (ONLY when hidden in tray — NEVER while visible!) ---
+            // --- Automatic memory trimming (when hidden in tray OR minimized; NEVER touches gpu-process!) ---
             let app_for_mem = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-                    let visible = app_for_mem
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let idle = app_for_mem
                         .get_webview_window("main")
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(true);
-                    if !visible {
+                        .map(|w| !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false))
+                        .unwrap_or(false);
+                    if idle {
                         win_sys::trim_app_memory();
                     }
                 }

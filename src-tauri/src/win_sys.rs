@@ -430,3 +430,32 @@ pub fn should_pause_animation(window: &tauri::WebviewWindow) -> bool {
 pub fn should_pause_animation(_window: &tauri::WebviewWindow) -> bool {
     false
 }
+
+/// Switch Edge WebView2's official `MemoryUsageTargetLevel` between NORMAL (0) and LOW (1).
+/// LOW aggressively frees unused Blink/V8/Skia caches while hidden in tray or minimized,
+/// WITHOUT losing the WebGL context or changing a single visible pixel.
+#[cfg(windows)]
+pub fn set_webview_low_memory(window: &tauri::WebviewWindow, low: bool) {
+    let _ = window.with_webview(move |webview| unsafe {
+        use webview2_com_sys::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+        let Ok(core) = webview.controller().CoreWebView2() else {
+            return;
+        };
+        let Ok(wv19) = core.cast::<ICoreWebView2_19>() else {
+            return;
+        };
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        let _ = wv19.SetMemoryUsageTargetLevel(level);
+    });
+}
+
+#[cfg(not(windows))]
+pub fn set_webview_low_memory(_window: &tauri::WebviewWindow, _low: bool) {}

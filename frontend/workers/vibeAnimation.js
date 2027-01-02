@@ -234,8 +234,8 @@ class UniformState {
         transparent: !(!e || !e.transparent),
         antialias: !(!e || !e.antialias),
         canvasSize: {
-          mobileSizePx: (e && e.canvasSize && e.canvasSize.mobileSizePx) ?? 430,
-          desktopSizePx: (e && e.canvasSize && e.canvasSize.desktopSizePx) ?? 650,
+          mobileSizePx: Math.min(384, (e && e.canvasSize && e.canvasSize.mobileSizePx) ?? 384),
+          desktopSizePx: Math.min(512, (e && e.canvasSize && e.canvasSize.desktopSizePx) ?? 512),
           mobileScale: (e && e.canvasSize && e.canvasSize.mobileScale) ?? 0.4,
           desktopScale: (e && e.canvasSize && e.canvasSize.desktopScale) ?? 0.35,
         },
@@ -263,11 +263,8 @@ class UniformState {
       this.updateSize());
   }
   get dpr() {
-    try {
-      return Math.min(1.5, Math.max(1, self.devicePixelRatio || 1));
-    } catch {
-      return 1;
-    }
+    // Blurred shader gradients look identical at 1x while cutting VRAM & fill rate by >55% on HiDPI
+    return 1;
   }
   get fragmentScale() {
     return this.isMobile

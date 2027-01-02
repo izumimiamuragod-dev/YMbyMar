@@ -11,6 +11,35 @@
   if (window.__YM_MARYF_SHIM_READY__) return;
   window.__YM_MARYF_SHIM_READY__ = true;
 
+  // Prevent stuck 0x0 cross-origin `https://yandex.ru/user-id` iframes from spawning an entire
+  // extra ~52 MB site-isolated Chromium renderer process! (Our `installProfileMenuFallback()` provides
+  // the working profile menu natively, and top-level passport/oauth login stays 100% untouched.)
+  const isBlockedIframeUrl = (u) => {
+    const s = String(u || "");
+    return s.includes("yandex.ru/user-id") || s.includes("yandex.by/user-id") || s.includes("yandex.kz/user-id");
+  };
+  try {
+    const iframeSrcDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "src");
+    if (iframeSrcDesc?.set) {
+      Object.defineProperty(HTMLIFrameElement.prototype, "src", {
+        configurable: true,
+        enumerable: true,
+        get: iframeSrcDesc.get,
+        set(val) {
+          if (isBlockedIframeUrl(val)) return iframeSrcDesc.set.call(this, "about:blank");
+          return iframeSrcDesc.set.call(this, val);
+        },
+      });
+    }
+    const origSetAttr = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function (name, val) {
+      if (this.tagName === "IFRAME" && String(name).toLowerCase() === "src" && isBlockedIframeUrl(val)) {
+        return origSetAttr.call(this, name, "about:blank");
+      }
+      return origSetAttr.call(this, name, val);
+    };
+  } catch {}
+
   // Disable WebView2 & DOM right-click context menu EVERYWHERE (main window & miniplayer)
   window.addEventListener(
     "contextmenu",
@@ -486,7 +515,7 @@
   // ------------------------------------------------------------------
   const localCache = {
     config: {
-      version: "1.2.0",
+      version: "1.3.1",
       isDevtoolsEnabled: false,
       sendAnonymizedMetrics: false,
       enableAutoUpdates: false,
@@ -932,9 +961,9 @@
   window.ENABLE_YNISON_REMOTE_CONTROL = Boolean(localCache.config.enableYnisonRemoteControl ?? true);
   window.YNISON_INTERCEPT_PLAYBACK = Boolean(localCache.config.ynisonInterceptPlayback ?? false);
   window.GLOBAL_SHORTCUTS = Boolean(modSettings().globalShortcuts?.enable ?? true);
-  window.MARYF_VERSION = "1.2.0";
+  window.MARYF_VERSION = "1.3.1";
   window.VERSION = "5.97.3";
-  window.PULSE_VERSION = "1.2.0 by:Maryf";
+  window.PULSE_VERSION = "1.3.1 by:Maryf";
   window.HOST_VERSION = "5.97.3";
   window.BRANCH = "maryf";
   window.PLATFORM = "win32";
