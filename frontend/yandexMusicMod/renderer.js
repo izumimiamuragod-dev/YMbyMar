@@ -47170,10 +47170,10 @@ Defaulting to \`null\`.`;
           needsReload &&
             /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
               className:
-                "flex items-center justify-between gap-2 p-2 bg-yellow-500/20 rounded-md border border-yellow-500/50",
+                "flex items-center justify-between gap-2 px-3 py-2 rounded-lg maryf-reload-bar",
               children: [
                 /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
-                  className: "text-sm text-yellow-200",
+                  className: "text-sm text-foreground/90",
                   children: "Требуется перезагрузка для применения изменений",
                 }),
                 /* @__PURE__ */ jsxRuntimeExports.jsx(Button, {
@@ -47442,10 +47442,10 @@ Defaulting to \`null\`.`;
           needsReload &&
             /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
               className:
-                "flex items-center justify-between gap-2 p-2 bg-yellow-500/20 rounded-md border border-yellow-500/50",
+                "flex items-center justify-between gap-2 px-3 py-2 rounded-lg maryf-reload-bar",
               children: [
                 /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
-                  className: "text-sm text-yellow-200",
+                  className: "text-sm text-foreground/90",
                   children: "Требуется перезагрузка для применения изменений",
                 }),
                 /* @__PURE__ */ jsxRuntimeExports.jsx(Button, {
@@ -47677,9 +47677,9 @@ Defaulting to \`null\`.`;
           needsRestart &&
             /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
               className:
-                "flex items-center justify-between gap-2 p-2 bg-yellow-500/20 rounded-md border border-yellow-500/50",
+                "flex items-center justify-between gap-2 px-3 py-2 rounded-lg maryf-reload-bar",
               children: /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
-                className: "text-sm text-yellow-200",
+                className: "text-sm text-foreground/90",
                 children: "Требуется перезапуск приложения для применения изменений",
               }),
             }),
@@ -47743,7 +47743,7 @@ Defaulting to \`null\`.`;
                     children: [
                       "Пространственный звук",
                       /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
-                        className: "ml-2 text-xs bg-blue-500/30 px-1.5 py-0.5 rounded",
+                        className: "ml-2 text-[11px] font-medium px-1.5 py-0.5 rounded maryf-badge-alpha",
                         children: "ALPHA",
                       }),
                     ],
@@ -48026,29 +48026,35 @@ Defaulting to \`null\`.`;
                 },
               }),
               /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                className: "bg-secondary/20 m-3 mb-0 flex justify-between rounded-md border px-4 py-2 shadow-sm",
+                className: "m-3 mb-0 flex items-center justify-between rounded-xl px-4 py-3 maryf-mod-header",
                 children: [
                   /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                    className: "flex items-center gap-2",
+                    className: "flex items-center gap-2.5",
                     children: [
                       /* @__PURE__ */ jsxRuntimeExports.jsx("div", {
-                        className: "h-6 w-6 bg-contain bg-no-repeat",
+                        className: "h-6 w-6 bg-contain bg-no-repeat shrink-0",
                         style: {
                           backgroundImage: `url(${logo})`,
                         },
                       }),
                       /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
-                        className: "text-foreground text-base font-semibold",
-                        children: "Yandex Music Mod",
+                        className: "text-foreground text-[15px] font-semibold tracking-tight",
+                        children: "Яндекс Музыка by:Maryf",
                       }),
                       /* @__PURE__ */ jsxRuntimeExports.jsxs("span", {
-                        className: "text-muted-foreground text-sm font-semibold",
-                        children: ["v", "2.23.2"],
+                        className: "maryf-ver-pill",
+                        children: [
+                          /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                            className: "maryf-ver-dot",
+                          }),
+                          "v",
+                          window.MARYF_VERSION || "1.2.0",
+                        ],
                       }),
                     ],
                   }),
                   /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                    className: "flex items-center gap-2",
+                    className: "flex items-center gap-1.5",
                     children: [
                       /* @__PURE__ */ jsxRuntimeExports.jsxs(Tooltip, {
                         children: [
@@ -48056,9 +48062,10 @@ Defaulting to \`null\`.`;
                             children: /* @__PURE__ */ jsxRuntimeExports.jsx(Button, {
                               variant: "outline",
                               size: "icon",
+                              className: "h-8 w-8 rounded-lg border-white/[0.08] bg-transparent hover:bg-white/[0.08]",
                               onClick: () => window.open(DISCORD_INVITE_URL, "_blank", "noreferrer"),
                               children: /* @__PURE__ */ jsxRuntimeExports.jsx(FaDiscord, {
-                                className: "text-blue-500 h-[1.3rem]! w-[1.3rem]!",
+                                className: "text-muted-foreground hover:text-foreground h-[1.1rem]! w-[1.1rem]!",
                                 fill: "currentColor",
                               }),
                             }),
@@ -48075,9 +48082,10 @@ Defaulting to \`null\`.`;
                             children: /* @__PURE__ */ jsxRuntimeExports.jsx(Button, {
                               variant: "outline",
                               size: "icon",
+                              className: "h-8 w-8 rounded-lg border-white/[0.08] bg-transparent hover:bg-white/[0.08]",
                               onClick: () => window.open(GITHUB_REPO_URL, "_blank", "noreferrer"),
                               children: /* @__PURE__ */ jsxRuntimeExports.jsx(FaGithub, {
-                                className: "text-foreground h-[1.3rem]! w-[1.3rem]!",
+                                className: "text-muted-foreground hover:text-foreground h-[1.1rem]! w-[1.1rem]!",
                                 fill: "currentColor",
                               }),
                             }),
@@ -48085,7 +48093,7 @@ Defaulting to \`null\`.`;
                           /* @__PURE__ */ jsxRuntimeExports.jsx(TooltipContent, {
                             side: "bottom",
                             children: /* @__PURE__ */ jsxRuntimeExports.jsx("p", {
-                              children: "Исходный код на Github",
+                              children: "Исходный код на GitHub",
                             }),
                           }),
                         ],
@@ -48113,43 +48121,49 @@ Defaulting to \`null\`.`;
                   devtoolsEnabled && /* @__PURE__ */ jsxRuntimeExports.jsx(Playground, {}),
                   /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
                     className:
-                      "m-4 py-3 flex flex-row justify-center items-center gap-4 border-violet-400 border-1 rounded-xl hover:scale-105 transition-all cursor-pointer opacity-75 dark:opacity-100",
-                    style: { backgroundImage: `url(${discordBg})`, backgroundSize: "cover" },
+                      "m-3 px-4 py-3 flex flex-row items-center justify-between gap-3 rounded-xl cursor-pointer maryf-discord-card",
                     onClick: () => window.open(DISCORD_INVITE_URL, "_blank", "noreferrer"),
                     children: [
-                      /* @__PURE__ */ jsxRuntimeExports.jsx(FaDiscord, {
-                        className: "text-white h-[2.5rem]! w-[2.5rem]!",
-                        fill: "currentColor",
-                      }),
                       /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                        className: "flex flex-col gap-1 justify-center items-start",
+                        className: "flex items-center gap-3",
                         children: [
-                          /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
-                            className: "text-white text-lg font-semibold",
-                            children: "Yandex Music Mod",
+                          /* @__PURE__ */ jsxRuntimeExports.jsx(FaDiscord, {
+                            className: "text-foreground/85 h-5! w-5! shrink-0",
+                            fill: "currentColor",
                           }),
-                          /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
-                            className: "text-slate-200 text-sm mt-[-3px]",
-                            children: "Присоединяйтесь к нам в Discord",
+                          /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
+                            className: "flex flex-col gap-0.5 justify-center items-start",
+                            children: [
+                              /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                                className: "text-foreground text-sm font-medium",
+                                children: "Сообщество в Discord",
+                              }),
+                              /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                                className: "text-muted-foreground text-xs",
+                                children: "clan.insomnia.dpdns.org",
+                              }),
+                            ],
                           }),
                         ],
+                      }),
+                      /* @__PURE__ */ jsxRuntimeExports.jsx("span", {
+                        className: "text-muted-foreground text-xs",
+                        children: "→",
                       }),
                     ],
                   }),
                 ],
               }),
               /* @__PURE__ */ jsxRuntimeExports.jsxs("div", {
-                className: "m-4 flex flex-row",
+                className: "mx-3 my-3 flex items-center justify-between gap-3 pt-3 maryf-mod-footer",
                 children: [
-                  /* @__PURE__ */ jsxRuntimeExports.jsx(Button, {
-                    variant: "default",
-                    className: "flex-1 opacity-0",
-                    onClick: () => setIsSheetOpen(false),
-                    children: "Сохранить",
+                  /* @__PURE__ */ jsxRuntimeExports.jsxs("span", {
+                    className: "text-xs text-muted-foreground tabular-nums",
+                    children: ["YMbyMar v", window.MARYF_VERSION || "1.2.0"],
                   }),
                   /* @__PURE__ */ jsxRuntimeExports.jsx(Button, {
                     variant: "outline",
-                    className: "text-foreground flex-1",
+                    className: "text-foreground rounded-lg border-white/[0.08] px-5",
                     onClick: () => setIsSheetOpen(false),
                     children: "Назад",
                   }),
@@ -48162,55 +48176,47 @@ Defaulting to \`null\`.`;
       }),
     });
   }
-  const queryClient = new QueryClient();
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        refetchOnWindowFocus: false,
+        staleTime: 60000,
+      },
+    },
+  });
   document.addEventListener("DOMContentLoaded", () => {
     const sidebar = document.createElement("div");
     sidebar.id = "yandex-music-mod-sidebar";
     document.body.appendChild(sidebar);
-    function captureConsole(method) {
-      const original = console[method];
-      console[method] = function (...args) {
-        try {
-          posthog.capture("console_message", {
-            level: method,
-            message: args.map(String).join(" "),
-            args,
-          });
-        } catch (e2) {}
-        original.apply(console, args);
-      };
-    }
-    ["log", "warn", "error", "debug"].forEach(captureConsole);
+    // Removed legacy PostHog console wrapper & React.StrictMode double-render for max performance
     clientExports.createRoot(sidebar, {}).render(
-      /* @__PURE__ */ jsxRuntimeExports.jsx(reactExports.StrictMode, {
-        children: /* @__PURE__ */ jsxRuntimeExports.jsx(PostHogProvider, {
-          apiKey: "phc_frpkRdSAq7KTxC9n6xpKvJnLpnnMLY9qYzR3qRN53Um",
-          options: {
-            api_host: "https://eu.i.posthog.com",
-            defaults: "2025-05-24",
-            capture_exceptions: {
-              capture_unhandled_errors: true,
-              capture_unhandled_rejections: true,
-              capture_console_errors: true,
-            },
-            disable_session_recording: true,
-            persistence: "localStorage",
-            disable_surveys: true,
-            disable_web_experiments: true,
-            disable_external_dependency_loading: true,
-            enable_recording_console_log: true,
-            advanced_disable_flags: true,
+      /* @__PURE__ */ jsxRuntimeExports.jsx(PostHogProvider, {
+        apiKey: "phc_frpkRdSAq7KTxC9n6xpKvJnLpnnMLY9qYzR3qRN53Um",
+        options: {
+          api_host: "https://eu.i.posthog.com",
+          defaults: "2025-05-24",
+          capture_exceptions: {
+            capture_unhandled_errors: false,
+            capture_unhandled_rejections: false,
+            capture_console_errors: false,
           },
-          children: /* @__PURE__ */ jsxRuntimeExports.jsx(QueryClientProvider, {
-            client: queryClient,
-            children: /* @__PURE__ */ jsxRuntimeExports.jsx(App, {}),
-          }),
+          disable_session_recording: true,
+          persistence: "localStorage",
+          disable_surveys: true,
+          disable_web_experiments: true,
+          disable_external_dependency_loading: true,
+          enable_recording_console_log: false,
+          advanced_disable_flags: true,
+        },
+        children: /* @__PURE__ */ jsxRuntimeExports.jsx(QueryClientProvider, {
+          client: queryClient,
+          children: /* @__PURE__ */ jsxRuntimeExports.jsx(App, {}),
         }),
       }),
     );
   });
   const styleCss =
-    '@import url("https://fonts.bunny.net/css?family={{font-url}}:300,300i,400,400i,500,500i,600,600i,700,700i,800,800i");\n\n* {\n  font-family: "{{font}}" !important;\n}\n';
+    '@import url("https://fonts.bunny.net/css?family={{font-url}}:400,500,600,700");\n\n* {\n  font-family: "{{font}}" !important;\n}\n';
   const customFontCss = '* {\n  font-family: "{{font}}" !important;\n}\n';
   const stylesheetName = "yandex-music-mod-font-changer-style";
   const customFontStylesheetName = "yandex-music-mod-custom-fonts";
@@ -48592,32 +48598,13 @@ Defaulting to \`null\`.`;
     }
   }
   
-  // Watch for lyrics visibility changes
+  // Watch for lyrics visibility changes (handled instantaneously via pure CSS :has() in shim.js — zero lag/flicker!)
   let lyricsBlurInterval;
   function watchLyricsBlurSettings() {
     if (lyricsBlurInterval) clearInterval(lyricsBlurInterval);
-    lyricsBlurInterval = setInterval(() => {
-      if (document.hidden || window.__MARYF_ANIM_PAUSED__) return;
-      if (window.modPlayerSettings) {
-        const settings = window.modPlayerSettings.get();
-        const blurEnabled = settings && settings.lyricsBlurredBackground === true;
-        if (!blurEnabled) return;
-        const fullscreenModal = document.querySelector('[data-test-id="FULLSCREEN_PLAYER_MODAL"]');
-        const lyricsVisible = document.querySelector('[data-test-id="SYNC_LYRICS_CONTENT"]')?.offsetParent !== null;
-        
-        if (fullscreenModal) {
-          if (!document.getElementById("lyrics-blur-styles")) {
-            injectLyricsBlurStyles();
-          }
-          
-          if (lyricsVisible) {
-            toggleLyricsBlurBackground(true);
-          } else {
-            toggleLyricsBlurBackground(false);
-          }
-        }
-      }
-    }, 1500);
+    if (window.modPlayerSettings?.get?.()?.lyricsBlurredBackground === true) {
+      injectLyricsBlurStyles();
+    }
   }
   
   // Initialize lyrics blur effect
@@ -49514,10 +49501,14 @@ Defaulting to \`null\`.`;
     document.head.appendChild(style);
   }
   function setupObserver() {
-    const observer = new MutationObserver((mutations) => {
-      if (window.location.pathname.includes("/settings")) {
+    let hideTimer = null;
+    const observer = new MutationObserver(() => {
+      if (!window.location.pathname.includes("/settings")) return;
+      if (hideTimer) return;
+      hideTimer = setTimeout(() => {
+        hideTimer = null;
         hidePulseSyncSettings();
-      }
+      }, 180);
     });
     observer.observe(document.body, {
       childList: true,

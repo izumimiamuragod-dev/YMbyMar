@@ -181,8 +181,12 @@ class Loop {
         const t = (e) => {
           if (!this.active) return;
           const i = e - this.last;
-          (i >= this.currentInterval() - 0.1 && ((this.last = e - (i % this.currentInterval())), this.fn(i)),
-            (this.rafId = self.requestAnimationFrame(t)));
+          // Clamp dt so waking from long idle/sleep never explodes shader time or freezes smoothing
+          if (i >= this.currentInterval() - 0.1) {
+            this.last = e - (i % this.currentInterval());
+            this.fn(Math.min(100, Math.max(1, i)));
+          }
+          this.rafId = self.requestAnimationFrame(t);
         };
         this.rafId = self.requestAnimationFrame(t);
       } else {
@@ -190,7 +194,7 @@ class Loop {
           if (!this.active) return;
           const t = performance.now(),
             e = t - this.last;
-          ((this.last = t), this.fn(e));
+          ((this.last = t), this.fn(Math.min(100, Math.max(1, e))));
         };
         t();
         this.timer = setInterval(t, this.currentInterval());
@@ -400,23 +404,30 @@ class Engine {
       this.setupGL(!0),
       this.buildProgram(),
       this.attachContextEvents(),
+      // Draw frame 1 immediately so the wave is NEVER a blank black canvas even if occluded on startup
+      this.render(16),
       this.loop.start());
   }
   attachContextEvents() {
-    const t = this.gl.canvas,
-      e = (t) => {
-        (t && t.preventDefault && t.preventDefault(), this.loop.stop());
-      },
-      i = () => {
-        try {
-          (this.setupGL(!1), this.buildProgram(), this.syncLoop());
-        } catch (t) {
-          post("vibe-animation-worker-error", String((t && t.message) || t || "Context restore failed"));
-        }
-      };
+    const t = this.gl.canvas;
+    this._onContextLost = (ev) => {
+      ev && ev.preventDefault && ev.preventDefault();
+      this.loop.stop();
+    };
+    this._onContextRestored = () => {
+      try {
+        // Must pass `true` to recreate vertex buffer `bufPos` after WebGL context loss!
+        this.setupGL(!0);
+        this.buildProgram();
+        this.syncLoop();
+      } catch (err) {
+        post("vibe-animation-worker-error", String((err && err.message) || err || "Context restore failed"));
+      }
+    };
     t &&
       t.addEventListener &&
-      (t.addEventListener("webglcontextlost", e, !1), t.addEventListener("webglcontextrestored", i, !1));
+      (t.addEventListener("webglcontextlost", this._onContextLost, !1),
+      t.addEventListener("webglcontextrestored", this._onContextRestored, !1));
   }
   setupGL(t) {
     const e = this.uniforms.getDimensions(),
@@ -515,6 +526,18 @@ class Engine {
         ((this.prev.vInteraction = t.vInteraction), this.gl.uniform1f(this.uLocs.vInteraction, t.vInteraction)));
   }
   render(t) {
+    if (!this.gl || (typeof this.gl.isContextLost === "function" && this.gl.isContextLost())) {
+      this.loop.stop();
+      return;
+    }
+    if (!this.program || !this.bufPos) {
+      try {
+        this.setupGL(!0);
+        this.buildProgram();
+      } catch {
+        return;
+      }
+    }
     const e =
       this.uniforms.energy.value > 0.28 ||
       this.uniforms.audioLow + this.uniforms.audioMiddle + this.uniforms.audioHigh > 0.03;
@@ -593,6 +616,10 @@ class Engine {
       this.loop.stop();
     } catch {}
     try {
+      const c = this.gl && this.gl.canvas;
+      c && c.removeEventListener && (this._onContextLost && c.removeEventListener("webglcontextlost", this._onContextLost, !1), this._onContextRestored && c.removeEventListener("webglcontextrestored", this._onContextRestored, !1));
+    } catch {}
+    try {
       this.program && this.gl.deleteProgram(this.program);
     } catch {}
     try {
@@ -631,6 +658,14 @@ self.addEventListener("message", (t) => {
         break;
       case "vibe-animation-worker-visibility":
         engine && engine.setVisible(n);
+        break;
+      case "vibe-animation-worker-ping":
+        post("vibe-animation-worker-pong", {
+          active: !!(engine && engine.loop && engine.loop.active),
+          enabled: !!(engine && engine.enabled),
+          visible: !!(engine && engine.visible),
+          lost: !!(engine && engine.gl && typeof engine.gl.isContextLost === "function" && engine.gl.isContextLost()),
+        });
         break;
       case "vibe-animation-worker-idle-animation":
         engine && engine.idle();

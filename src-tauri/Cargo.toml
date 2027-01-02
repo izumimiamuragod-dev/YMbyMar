@@ -1,6 +1,6 @@
 [package]
 name = "ym-maryf"
-version = "1.1.0"
+version = "1.2.0"
 description = "Яндекс Музыка by:Maryf — оптимизированный Tauri-клиент"
 authors = ["Maryf"]
 edition = "2021"

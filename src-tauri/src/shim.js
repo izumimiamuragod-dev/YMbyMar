@@ -486,7 +486,7 @@
   // ------------------------------------------------------------------
   const localCache = {
     config: {
-      version: "1.1.0",
+      version: "1.2.0",
       isDevtoolsEnabled: false,
       sendAnonymizedMetrics: false,
       enableAutoUpdates: false,
@@ -580,7 +580,8 @@
       localCache.config = snap.config;
       if (snap.modStorage) localCache.modStorage = snap.modStorage;
       localCache.autostart = Boolean(snap.autostart);
-      // Sync DEVICE_INFO uuid/device_id from persistent Rust store
+      // Sync DEVICE_INFO uuid/device_id & real app version from persistent Rust store
+      if (snap.modVersion) window.MARYF_VERSION = String(snap.modVersion);
       if (snap.config.uuid) window.DEVICE_INFO.uuid = String(snap.config.uuid);
       if (snap.config.deviceId) window.DEVICE_INFO.device_id = String(snap.config.deviceId);
       // Mirror modStorage to window event subscribers
@@ -792,21 +793,41 @@
   });
 
   // ------------------------------------------------------------------
-  // 4. Smart WebGL Wave Pause: pauses animation ONLY when window is
-  //    occluded by another window, minimized, hidden in tray, or under a fullscreen app!
+  // 4. Smart WebGL Wave Pause + Watchdog (prevents freeze after long idle/sleep!)
+  //    Pauses animation ONLY when window is occluded, minimized, hidden in tray,
+  //    or under a fullscreen app; auto-recovers if WebGL context stalls/resets.
   // ------------------------------------------------------------------
   let animPaused = false;
   window.__MARYF_ANIM_PAUSED__ = false;
   const vibeWorkers = new Set();
+  const workerLastPong = new WeakMap();
   const OrigWorker = window.Worker;
   if (typeof OrigWorker === "function") {
     const WrappedWorker = function (scriptURL, options) {
       const w = new OrigWorker(scriptURL, options);
       try {
+        w.addEventListener("message", (ev) => {
+          const d = ev?.data;
+          if (!d) return;
+          if (d.type === "vibe-animation-worker-pong") {
+            workerLastPong.set(w, Date.now());
+            const p = d.payload || {};
+            if (!animPaused && p.enabled && !p.lost && (!p.active || !p.visible)) {
+              try {
+                w.postMessage({ type: "vibe-animation-worker-visibility", payload: true });
+                w.postMessage({ type: "vibe-animation-worker-enable" });
+              } catch {}
+            } else if (!animPaused && p.lost) {
+              // Nudge Yandex Music layout so it rebuilds a fresh OffscreenCanvas/worker cleanly
+              window.dispatchEvent(new Event("resize"));
+            }
+          }
+        });
         const origPost = w.postMessage.bind(w);
         w.postMessage = function (msg, transfer) {
           if (msg && msg.type === "vibe-animation-worker-init" && !vibeWorkers.has(w)) {
             vibeWorkers.add(w);
+            workerLastPong.set(w, Date.now());
             const origTerm = w.terminate.bind(w);
             w.terminate = function () {
               vibeWorkers.delete(w);
@@ -829,6 +850,7 @@
   const origRAF = window.requestAnimationFrame.bind(window);
   const pausedRafQueue = new Map();
   let nextPausedRafId = 1;
+  let watchdogTimer = null;
   window.requestAnimationFrame = function (cb) {
     if (animPaused) {
       const pid = nextPausedRafId++;
@@ -841,24 +863,62 @@
     }
     return origRAF(cb);
   };
+  const wakeAndVerifyWorkers = () => {
+    vibeWorkers.forEach((w) => {
+      try { w.postMessage({ type: "vibe-animation-worker-visibility", payload: true }); } catch {}
+    });
+    if (watchdogTimer) clearTimeout(watchdogTimer);
+    watchdogTimer = setTimeout(() => {
+      watchdogTimer = null;
+      if (animPaused) return;
+      vibeWorkers.forEach((w) => {
+        const sentAt = Date.now();
+        try { w.postMessage({ type: "vibe-animation-worker-ping" }); } catch {}
+        setTimeout(() => {
+          if (animPaused) return;
+          if ((workerLastPong.get(w) || 0) < sentAt) {
+            try {
+              w.postMessage({ type: "vibe-animation-worker-visibility", payload: true });
+              w.postMessage({ type: "vibe-animation-worker-enable" });
+            } catch {}
+          }
+        }, 650);
+      });
+    }, 250);
+  };
   const setAnimActive = (active) => {
     const nextPaused = !active;
-    if (nextPaused === animPaused) return;
+    if (nextPaused === animPaused) {
+      if (active) wakeAndVerifyWorkers();
+      return;
+    }
     animPaused = nextPaused;
     window.__MARYF_ANIM_PAUSED__ = nextPaused;
-    if (active && pausedRafQueue.size > 0) {
-      pausedRafQueue.forEach(({ tid, cb }) => {
-        clearTimeout(tid);
-        origRAF(cb);
+    if (active) {
+      if (pausedRafQueue.size > 0) {
+        pausedRafQueue.forEach(({ tid, cb }) => {
+          clearTimeout(tid);
+          origRAF(cb);
+        });
+        pausedRafQueue.clear();
+      }
+      wakeAndVerifyWorkers();
+    } else {
+      if (watchdogTimer) {
+        clearTimeout(watchdogTimer);
+        watchdogTimer = null;
+      }
+      vibeWorkers.forEach((w) => {
+        try { w.postMessage({ type: "vibe-animation-worker-visibility", payload: false }); } catch {}
       });
-      pausedRafQueue.clear();
     }
-    vibeWorkers.forEach((w) => {
-      try { w.postMessage({ type: "vibe-animation-worker-visibility", payload: Boolean(active) }); } catch {}
-    });
   };
   listen("window-animation-active", (active) => setAnimActive(Boolean(active)));
   listen("window-visibility-changed", (visible) => setAnimActive(Boolean(visible)));
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !animPaused) wakeAndVerifyWorkers();
+  });
+  window.__MARYF_VIBE_WORKERS__ = vibeWorkers;
 
   // ------------------------------------------------------------------
   // 5. Expose YM & Mod globals expected by frontend/ & yandexMusicMod
@@ -872,8 +932,9 @@
   window.ENABLE_YNISON_REMOTE_CONTROL = Boolean(localCache.config.enableYnisonRemoteControl ?? true);
   window.YNISON_INTERCEPT_PLAYBACK = Boolean(localCache.config.ynisonInterceptPlayback ?? false);
   window.GLOBAL_SHORTCUTS = Boolean(modSettings().globalShortcuts?.enable ?? true);
+  window.MARYF_VERSION = "1.2.0";
   window.VERSION = "5.97.3";
-  window.PULSE_VERSION = "1.1.0 by:Maryf";
+  window.PULSE_VERSION = "1.2.0 by:Maryf";
   window.HOST_VERSION = "5.97.3";
   window.BRANCH = "maryf";
   window.PLATFORM = "win32";
@@ -1284,11 +1345,14 @@
   }
 
   // ------------------------------------------------------------------
-  // 7. Native-styled GitHub Update Notification Toast
-  //    Matches Yandex Music's exact NotificationUpdate / Popover design tokens!
+  // 7. Non-blocking GitHub Auto-Update Card (graphite + #ff7600 accent)
+  //    - "Скачать": downloads YMbyMar.exe, replaces current binary, refreshes Desktop shortcut, relaunches
+  //    - "Позже": snoozes auto-popup for exactly 48 hours (2 суток), then shows again
   // ------------------------------------------------------------------
   const TOAST_ID = "maryf-update-toast";
   const STYLE_ID = "maryf-update-toast-style";
+  const SNOOZE_KEY = "maryf_update_snooze_until";
+  const SNOOZE_MS = 48 * 60 * 60 * 1000;
 
   function injectToastStyles() {
     if (document.getElementById(STYLE_ID)) return;
@@ -1297,59 +1361,69 @@
     style.textContent = `
       #${TOAST_ID} {
         position: fixed;
-        inset-block-end: calc(var(--ym-spacer-size-xxl, 24px) + 72px);
-        inset-inline-end: var(--ym-spacer-size-l, 20px);
+        inset-block-end: 88px;
+        inset-inline-end: 20px;
         z-index: 99999;
-        width: min(370px, calc(100vw - 32px));
-        background-color: var(--ym-background-color-primary-enabled-popover, #1a1a1a);
-        border: 1px solid var(--ym-outline-color-primary-disabled, rgba(255, 255, 255, 0.1));
-        border-radius: var(--ym-radius-size-xl, 16px);
-        box-shadow:
-          0 0.0625rem 1.5rem 0 var(--ym-shadow-xl, rgba(0, 0, 0, 0.55)),
-          0 -0.0625rem 1.5rem 0 var(--ym-shadow-s, rgba(0, 0, 0, 0.25));
-        padding: var(--ym-spacer-size-m, 16px);
-        padding-inline-start: var(--ym-spacer-size-l, 20px);
-        color: var(--ym-controls-color-primary-text-enabled_variant, #ffffff);
+        width: min(384px, calc(100vw - 32px));
+        background: rgba(23, 23, 26, 0.94);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 16px;
+        box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.28);
+        padding: 16px 18px;
+        color: #f4f4f5;
         font-family: var(--ym-font-text, "YSText", system-ui, -apple-system, sans-serif);
-        font-size: 14px;
-        line-height: 1.4;
+        font-size: 13.5px;
+        line-height: 1.45;
         display: flex;
         flex-direction: column;
         gap: 12px;
         opacity: 0;
-        transform: translateY(14px) scale(0.98);
-        transition: opacity 0.22s ease, transform 0.22s ease;
-        backdrop-filter: blur(18px);
-        -webkit-backdrop-filter: blur(18px);
+        transform: translateY(12px);
+        transition: opacity 0.2s ease-out, transform 0.2s ease-out;
+        backdrop-filter: blur(16px);
+        -webkit-backdrop-filter: blur(16px);
+        pointer-events: auto;
       }
       #${TOAST_ID}.maryf-visible {
         opacity: 1;
-        transform: translateY(0) scale(1);
+        transform: translateY(0);
       }
       #${TOAST_ID} .maryf-toast-header {
         display: flex;
-        align-items: center;
+        align-items: flex-start;
         justify-content: space-between;
-        gap: 10px;
+        gap: 12px;
       }
-      #${TOAST_ID} .maryf-toast-title {
+      #${TOAST_ID} .maryf-toast-heading {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 0;
         font-weight: 600;
         font-size: 14px;
-        color: var(--ym-controls-color-primary-text-enabled_variant, #ffffff);
-        margin: 0;
+        color: #ffffff;
+        letter-spacing: -0.01em;
+      }
+      #${TOAST_ID} .maryf-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #ff7600;
+        flex-shrink: 0;
       }
       #${TOAST_ID} .maryf-toast-sub {
-        font-size: 12.5px;
-        color: var(--ym-controls-color-secondary-text-enabled, rgba(255, 255, 255, 0.62));
-        margin: 0;
+        font-size: 12px;
+        color: rgba(255, 255, 255, 0.56);
+        margin: 3px 0 0 16px;
+        font-variant-numeric: tabular-nums;
       }
       #${TOAST_ID} .maryf-toast-close {
         background: transparent;
         border: none;
-        color: var(--ym-controls-color-secondary-text-enabled, rgba(255, 255, 255, 0.55));
+        color: rgba(255, 255, 255, 0.48);
         width: 28px;
         height: 28px;
-        border-radius: 50%;
+        border-radius: 8px;
         cursor: pointer;
         display: inline-flex;
         align-items: center;
@@ -1361,41 +1435,94 @@
         flex-shrink: 0;
       }
       #${TOAST_ID} .maryf-toast-close:hover {
-        background: var(--ym-controls-color-secondary-default-hovered, rgba(255, 255, 255, 0.1));
-        color: var(--ym-controls-color-primary-text-enabled_variant, #ffffff);
+        background: rgba(255, 255, 255, 0.08);
+        color: #ffffff;
+      }
+      #${TOAST_ID} .maryf-toast-notes {
+        max-height: 132px;
+        overflow-y: auto;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12.5px;
+        color: rgba(255, 255, 255, 0.78);
+        scrollbar-width: thin;
+      }
+      #${TOAST_ID} .maryf-toast-note-line {
+        margin: 0;
+        word-break: break-word;
+      }
+      #${TOAST_ID} .maryf-toast-note-head {
+        margin: 4px 0 0 0;
+        font-size: 12px;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.92);
+      }
+      #${TOAST_ID} .maryf-progress-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      #${TOAST_ID} .maryf-progress-label {
+        margin: 0;
+        font-size: 12px;
+        color: rgba(255, 255, 255, 0.72);
+        font-variant-numeric: tabular-nums;
+      }
+      #${TOAST_ID} .maryf-progress-track {
+        width: 100%;
+        height: 6px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+      }
+      #${TOAST_ID} .maryf-progress-fill {
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        background: #ff7600;
+        transition: width 0.15s ease-out;
       }
       #${TOAST_ID} .maryf-toast-actions {
         display: flex;
         align-items: center;
-        gap: 8px;
         justify-content: flex-end;
+        gap: 8px;
       }
       #${TOAST_ID} .maryf-btn-primary {
-        background-color: var(--ym-controls-color-primary-default-enabled, #ffdb4d);
-        color: var(--ym-controls-color-primary-on_default-enabled, #000000);
+        background: #ff7600;
+        color: #000000;
         border: none;
-        border-radius: var(--ym-radius-size-round, 9999px);
-        padding: 8px 18px;
+        border-radius: 10px;
+        padding: 8px 16px;
         font-family: inherit;
         font-size: 13px;
         font-weight: 600;
         cursor: pointer;
         transition: background-color 0.15s ease, transform 0.1s ease;
-        min-width: 7.5rem;
+        min-width: 96px;
       }
       #${TOAST_ID} .maryf-btn-primary:hover {
-        background-color: var(--ym-controls-color-primary-default-hovered, #dada0b);
+        background: #ff8c26;
       }
       #${TOAST_ID} .maryf-btn-primary:active {
-        background-color: var(--ym-controls-color-primary-default-pressed, #ffff80);
         transform: scale(0.97);
       }
+      #${TOAST_ID} .maryf-btn-primary:disabled,
+      #${TOAST_ID} .maryf-btn-secondary:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
       #${TOAST_ID} .maryf-btn-secondary {
-        background-color: var(--ym-controls-color-secondary-default-enabled, rgba(255, 255, 255, 0.08));
-        color: var(--ym-controls-color-primary-text-enabled_variant, #ffffff);
-        border: none;
-        border-radius: var(--ym-radius-size-round, 9999px);
-        padding: 8px 16px;
+        background: rgba(255, 255, 255, 0.07);
+        color: rgba(255, 255, 255, 0.88);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        padding: 8px 14px;
         font-family: inherit;
         font-size: 13px;
         font-weight: 500;
@@ -1403,7 +1530,7 @@
         transition: background-color 0.15s ease;
       }
       #${TOAST_ID} .maryf-btn-secondary:hover {
-        background-color: var(--ym-controls-color-secondary-default-hovered, rgba(255, 255, 255, 0.14));
+        background: rgba(255, 255, 255, 0.12);
       }
     `;
     (document.head || document.documentElement).appendChild(style);
@@ -1413,93 +1540,218 @@
     const el = document.getElementById(TOAST_ID);
     if (!el) return;
     el.classList.remove("maryf-visible");
-    setTimeout(() => el.remove(), 240);
+    setTimeout(() => el.remove(), 220);
   }
+
+  function isUpdateSnoozed() {
+    try {
+      const until = Number(localStorage.getItem(SNOOZE_KEY) || "0");
+      return Number.isFinite(until) && Date.now() < until;
+    } catch {
+      return false;
+    }
+  }
+
+  function snoozeUpdateTwoDays() {
+    try {
+      localStorage.setItem(SNOOZE_KEY, String(Date.now() + SNOOZE_MS));
+    } catch {}
+    dismissToast();
+  }
+
+  function formatMb(bytes) {
+    return (bytes / (1024 * 1024)).toFixed(1);
+  }
+
+  let activeUpdateProgressEl = null;
 
   function showUpdateToast(info, isManual) {
     if (!info) return;
     if (!info.available && !isManual) return;
+    if (!isManual && info.available && isUpdateSnoozed()) return;
 
-    injectToastStyles();
-    const prev = document.getElementById(TOAST_ID);
-    if (prev) prev.remove();
+    const mount = () => {
+      injectToastStyles();
+      const prev = document.getElementById(TOAST_ID);
+      if (prev) prev.remove();
 
-    const toast = document.createElement("div");
-    toast.id = TOAST_ID;
-    toast.setAttribute("role", "status");
+      const toast = document.createElement("div");
+      toast.id = TOAST_ID;
+      toast.setAttribute("role", "status");
 
-    const header = document.createElement("div");
-    header.className = "maryf-toast-header";
+      const header = document.createElement("div");
+      header.className = "maryf-toast-header";
 
-    const textWrap = document.createElement("div");
-    const title = document.createElement("p");
-    title.className = "maryf-toast-title";
-    const sub = document.createElement("p");
-    sub.className = "maryf-toast-sub";
+      const textWrap = document.createElement("div");
+      const heading = document.createElement("p");
+      heading.className = "maryf-toast-heading";
+      const dot = document.createElement("span");
+      dot.className = "maryf-dot";
+      const headingText = document.createElement("span");
 
-    if (info.available) {
-      title.textContent = `Доступно обновление v${info.latestVersion}`;
-      sub.textContent = `Установлена v${info.currentVersion} · Яндекс Музыка by:Maryf`;
+      const sub = document.createElement("p");
+      sub.className = "maryf-toast-sub";
+
+      if (info.available) {
+        headingText.textContent = `Новая версия v${info.latestVersion}`;
+        const sizeTxt = info.assetSize > 0 ? ` · ${formatMb(info.assetSize)} MB` : "";
+        sub.textContent = `Сейчас v${info.currentVersion} → v${info.latestVersion}${sizeTxt}`;
+      } else {
+        headingText.textContent = "Обновлений нет";
+        sub.textContent = `Установлена актуальная версия v${info.currentVersion}`;
+      }
+      heading.appendChild(dot);
+      heading.appendChild(headingText);
+      textWrap.appendChild(heading);
+      textWrap.appendChild(sub);
+
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "maryf-toast-close";
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", "Закрыть");
+      closeBtn.textContent = "×";
+      closeBtn.onclick = dismissToast;
+
+      header.appendChild(textWrap);
+      header.appendChild(closeBtn);
+      toast.appendChild(header);
+
+      // Safe markdown-lite changelog preview (never uses innerHTML!)
+      if (info.available && info.body && typeof info.body === "string") {
+        const rawLines = info.body
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith("## Что нового"))
+          .slice(0, 10);
+        if (rawLines.length > 0) {
+          const notes = document.createElement("div");
+          notes.className = "maryf-toast-notes";
+          rawLines.forEach((raw) => {
+            const p = document.createElement("p");
+            const clean = raw.replace(/\*\*/g, "").replace(/`/g, "");
+            if (clean.startsWith("### ")) {
+              p.className = "maryf-toast-note-head";
+              p.textContent = clean.slice(4);
+            } else if (clean.startsWith("- ") || clean.startsWith("* ")) {
+              p.className = "maryf-toast-note-line";
+              p.textContent = "• " + clean.slice(2);
+            } else {
+              p.className = "maryf-toast-note-line";
+              p.textContent = clean;
+            }
+            notes.appendChild(p);
+          });
+          toast.appendChild(notes);
+        }
+      }
+
+      if (info.available) {
+        const progressWrap = document.createElement("div");
+        progressWrap.className = "maryf-progress-wrap";
+        progressWrap.style.display = "none";
+        const progressLabel = document.createElement("p");
+        progressLabel.className = "maryf-progress-label";
+        const progressTrack = document.createElement("div");
+        progressTrack.className = "maryf-progress-track";
+        const progressFill = document.createElement("div");
+        progressFill.className = "maryf-progress-fill";
+        progressTrack.appendChild(progressFill);
+        progressWrap.appendChild(progressLabel);
+        progressWrap.appendChild(progressTrack);
+        toast.appendChild(progressWrap);
+
+        const actions = document.createElement("div");
+        actions.className = "maryf-toast-actions";
+
+        const laterBtn = document.createElement("button");
+        laterBtn.className = "maryf-btn-secondary";
+        laterBtn.type = "button";
+        laterBtn.textContent = "Позже";
+        laterBtn.title = "Напомнить через 2 суток";
+        laterBtn.onclick = snoozeUpdateTwoDays;
+
+        const dlBtn = document.createElement("button");
+        dlBtn.className = "maryf-btn-primary";
+        dlBtn.type = "button";
+        dlBtn.textContent = "Скачать";
+        dlBtn.onclick = async () => {
+          if (!info.downloadUrl) {
+            invoke("open_external", {
+              url: info.htmlUrl || "https://github.com/izumimiamuragod-dev/YMbyMar/releases/latest",
+            });
+            dismissToast();
+            return;
+          }
+          dlBtn.disabled = true;
+          laterBtn.disabled = true;
+          closeBtn.disabled = true;
+          dlBtn.textContent = "Загрузка...";
+          progressWrap.style.display = "flex";
+          progressLabel.textContent = "Подготовка загрузки...";
+          progressFill.style.width = "4%";
+          activeUpdateProgressEl = { label: progressLabel, fill: progressFill };
+          try {
+            await invoke("download_and_install_update", { downloadUrl: info.downloadUrl });
+            progressLabel.textContent = "Замена файла и обновление ярлыка...";
+            progressFill.style.width = "100%";
+          } catch (err) {
+            activeUpdateProgressEl = null;
+            dlBtn.disabled = false;
+            laterBtn.disabled = false;
+            closeBtn.disabled = false;
+            dlBtn.textContent = "Открыть GitHub";
+            progressLabel.textContent = "Ошибка автообновления: " + String(err || "неизвестно");
+            dlBtn.onclick = () => {
+              invoke("open_external", {
+                url: info.htmlUrl || "https://github.com/izumimiamuragod-dev/YMbyMar/releases/latest",
+              });
+              dismissToast();
+            };
+          }
+        };
+
+        actions.appendChild(laterBtn);
+        actions.appendChild(dlBtn);
+        toast.appendChild(actions);
+      } else {
+        setTimeout(dismissToast, 3500);
+      }
+
+      document.body.appendChild(toast);
+      origRAF(() => toast.classList.add("maryf-visible"));
+    };
+
+    if (!isManual && typeof window.requestIdleCallback === "function") {
+      window.requestIdleCallback(mount, { timeout: 1500 });
     } else {
-      title.textContent = "Обновлений нет";
-      sub.textContent = `У вас актуальная версия v${info.currentVersion}`;
+      mount();
     }
-
-    textWrap.appendChild(title);
-    textWrap.appendChild(sub);
-
-    const closeBtn = document.createElement("button");
-    closeBtn.className = "maryf-toast-close";
-    closeBtn.type = "button";
-    closeBtn.setAttribute("aria-label", "Закрыть");
-    closeBtn.textContent = "×";
-    closeBtn.onclick = dismissToast;
-
-    header.appendChild(textWrap);
-    header.appendChild(closeBtn);
-    toast.appendChild(header);
-
-    if (info.available) {
-      const actions = document.createElement("div");
-      actions.className = "maryf-toast-actions";
-
-      const laterBtn = document.createElement("button");
-      laterBtn.className = "maryf-btn-secondary";
-      laterBtn.type = "button";
-      laterBtn.textContent = "Позже";
-      laterBtn.onclick = dismissToast;
-
-      const dlBtn = document.createElement("button");
-      dlBtn.className = "maryf-btn-primary";
-      dlBtn.type = "button";
-      dlBtn.textContent = "Скачать";
-      dlBtn.onclick = () => {
-        invoke("open_external", {
-          url: info.htmlUrl || "https://github.com/izumimiamuragod-dev/YMbyMar",
-        });
-        dismissToast();
-      };
-
-      actions.appendChild(laterBtn);
-      actions.appendChild(dlBtn);
-      toast.appendChild(actions);
-    } else {
-      setTimeout(dismissToast, 4000);
-    }
-
-    document.body.appendChild(toast);
-    origRAF(() => toast.classList.add("maryf-visible"));
   }
+
+  listen("maryf:update-progress", (p) => {
+    if (!activeUpdateProgressEl || !p) return;
+    if (p.stage === "installing") {
+      activeUpdateProgressEl.fill.style.width = "100%";
+      activeUpdateProgressEl.label.textContent = "Замена YMbyMar.exe, обновление ярлыка и перезапуск...";
+    } else {
+      const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+      activeUpdateProgressEl.fill.style.width = pct + "%";
+      const dl = p.downloaded ? formatMb(p.downloaded) : "0.0";
+      const tot = p.total ? ` / ${formatMb(p.total)} MB` : " MB";
+      activeUpdateProgressEl.label.textContent = `Скачивание: ${pct}% · ${dl}${tot}`;
+    }
+  });
 
   listen("maryf:update-available", (info) => showUpdateToast(info, false));
   listen("maryf:update-check-result", (info) => showUpdateToast(info, true));
 
-  // Manual debug/test helper (accessible via console if needed)
+  // Manual debug/test helper (bypasses 48h snooze)
   window.__MARYF_CHECK_UPDATES__ = async () => {
     const info = await invoke("check_updates");
     showUpdateToast(info, true);
     return info;
   };
+  window.__MARYF_SHOW_UPDATE_PREVIEW__ = (info) => showUpdateToast(info, true);
 
   // Init DOM hooks
   function installProfileMenuFallback() {
@@ -1904,7 +2156,7 @@
       [class*="VibePage_textContainer"]:not([class*="VibePage_textContainer_withCover"]) {
         position: relative !important;
         padding-inline: 24px !important;
-        padding-block-end: 0 !important;
+        padding-block-end: var(--play-button-size, 84px) !important;
         height: auto !important;
       }
       [class*="VibePage_textContainer_withCover"] {
@@ -1997,6 +2249,16 @@
         transition: none !important;
       }
 
+      /* Instant zero-flicker fullscreen cover/lyrics blur (0ms lag, 0% CPU — replaces 1500ms polling!) */
+      [data-test-id="FULLSCREEN_PLAYER_MODAL"] {
+        transition: none !important;
+      }
+      [data-test-id="FULLSCREEN_PLAYER_MODAL"]:has([data-test-id="SYNC_LYRICS_CONTENT"]) {
+        --player-average-color-background: transparent !important;
+        backdrop-filter: blur(28px) saturate(135%) !important;
+        -webkit-backdrop-filter: blur(28px) saturate(135%) !important;
+      }
+
       /* Kill Yandex's built-in blur on non-active swiper slides across BOTH layouts */
       [class*="VibePage_root"] > section.swiper *,
       [class*="VibePage_wheel"] * {
@@ -2049,7 +2311,7 @@
       }
       [class*="VibePage_root_legacy"] [class*="VibePage_context"] {
         flex: 0 0 auto !important;
-        margin: 16px auto 4px auto !important;
+        margin: auto auto 6px auto !important;
         display: flex !important;
         justify-content: center !important;
         align-items: center !important;
@@ -2065,24 +2327,25 @@
         letter-spacing: -0.01em !important;
       }
       [class*="VibePage_root_legacy"] [class*="VibePage_entityMeta"] {
-        flex: 1 1 auto !important;
+        flex: 0 0 auto !important;
         justify-content: flex-end !important;
         padding-block-end: 0 !important;
         overflow: visible !important;
       }
       [class*="VibePage_root_legacy"] [class*="VibePage_textContainer"]:not([class*="VibePage_textContainer_withCover"]) {
         justify-content: center !important;
-        margin: auto 0 !important;
+        padding-block-end: 0 !important;
+        margin: 0 0 12px 0 !important;
       }
       [class*="VibePage_root_legacy"] [class*="VibePage_textContainer"]:not([class*="VibePage_textContainer_withCover"]) [class*="VibePage_text"],
       [class*="VibePage_root_legacy"] [class*="VibePage_textContainer"]:not([class*="VibePage_textContainer_withCover"]) h1,
       [class*="VibePage_root_legacy"] [class*="VibePage_textContainer"]:not([class*="VibePage_textContainer_withCover"]) h2 {
-        font-size: clamp(34px, 4.6vw, 56px) !important;
+        font-size: clamp(38px, 5.1vw, 62px) !important;
       }
       [class*="VibePage_root_legacy"] [class*="VibePage_textContainer_withCover"] {
         position: relative !important;
         inset: auto !important;
-        margin: 6px auto -18px auto !important;
+        margin: 2px auto -16px auto !important;
         min-height: 0 !important;
         z-index: 4 !important;
       }
@@ -2091,7 +2354,7 @@
       [class*="VibePage_root_legacy"] [class*="VibePage_textContainer_withCover"] h2,
       [class*="VibePage_root_legacy"] [class*="VibePage_textContainer_withCover"] a,
       [class*="VibePage_root_legacy"] [class*="VibePage_textContainer_withCover"] span {
-        font-size: clamp(30px, 4.0vw, 48px) !important;
+        font-size: clamp(34px, 4.5vw, 54px) !important;
         line-height: 1.08 !important;
         letter-spacing: -0.025em !important;
         text-shadow: none !important;
@@ -2195,13 +2458,51 @@
         border-color: rgba(255, 255, 255, 0.22) !important;
       }
       ` : `
-      /* Redesigned "Моя волна" layout parity polish */
+      /* Redesigned "Моя волна" layout parity polish:
+         Keep generous room above Play button (NO overlap!) & bump artist name slightly! */
       [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) {
         grid-template-columns: minmax(360px, 4.4fr) 0.25fr 7.35fr !important;
       }
       [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_meta"] {
         min-height: 0 !important;
-        padding-block: 20px 24px !important;
+        padding-block: 24px 28px !important;
+        gap: 10px !important;
+        justify-content: center !important;
+      }
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_context"] {
+        flex: 0 0 auto !important;
+        margin: auto auto 6px auto !important;
+        min-height: 0 !important;
+        height: auto !important;
+      }
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_entityMeta"] {
+        flex: 0 0 auto !important;
+        min-height: 0 !important;
+        height: auto !important;
+        justify-content: center !important;
+        margin-bottom: 16px !important;
+      }
+      /* Reserve room for the absolute-positioned AlbumCover_playButton (104px) floating up from playerBlock */
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_textContainer"]:not([class*="VibePage_textContainer_withCover"]) {
+        padding-block-end: 128px !important;
+      }
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_entityMeta"] [class*="VibePage_text"]:not([class*="VibePage_textContainer"]),
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_entityMeta"] h1,
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_entityMeta"] h2 {
+        font-size: clamp(32px, 4.1vw, 54px) !important;
+      }
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_textContainer_withCover"] [class*="VibePage_text"],
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_textContainer_withCover"] h1,
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_textContainer_withCover"] h2,
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_textContainer_withCover"] a,
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_textContainer_withCover"] span {
+        font-size: clamp(26px, 3.2vw, 42px) !important;
+      }
+      [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_playerBlock"] {
+        position: relative !important;
+        z-index: 4 !important;
+        margin-top: 8px !important;
+        margin-bottom: auto !important;
       }
       [class*="VibePage_root"]:not([class*="VibePage_root_legacy"]) [class*="VibePage_wheel"] {
         scrollbar-width: none !important;
@@ -2243,23 +2544,54 @@
   function installWaveAutoPreload() {
     if (window.__MARYF_WAVE_PRELOADED__) return;
     window.__MARYF_WAVE_PRELOADED__ = true;
+    const dbg = { clicks: 0, state: "init", path: location.pathname, foundPlay: false, loaded: false };
+    window.__MARYF_PRELOAD_DEBUG__ = dbg;
 
-    const findPlayBtn = () =>
-      document.querySelector(
+    const isWavePath = () => location.pathname === "/" || location.pathname === "/wave" || location.pathname.startsWith("/wave/");
+    const findPlayBtn = () => {
+      const direct = document.querySelector(
+        '[class*="VibePlayerBar_root"] button[data-test-id="PLAY_BUTTON"], ' +
+        '[class*="VibePage_playerBlock"] button[data-test-id="PLAY_BUTTON"], ' +
         'button[data-test-id="PLAY_BUTTON"], ' +
         '[class*="VibePlayerBar_root"] button[aria-label*="Воспроизв"], ' +
+        '[class*="VibePlayerBar_root"] button[aria-label*="Play"], ' +
         '[class*="PlayerBar_root"] button[aria-label*="Воспроизв"], ' +
         '[class*="VibePage_playerBlock"] button[aria-label*="Воспроизв"]'
       );
-    const findPauseBtn = () =>
-      document.querySelector(
+      if (direct && !direct.disabled) return direct;
+      // Fallback for redesigned wave UI where the center play button only carries an SVG sprite `#play` icon
+      const vibeBtns = document.querySelectorAll('[class*="VibePlayerBar_root"] button, [class*="VibePage_playerBlock"] button');
+      for (const b of vibeBtns) {
+        if (b.disabled) continue;
+        const useEl = b.querySelector("use");
+        const href = useEl ? (useEl.getAttribute("xlink:href") || useEl.getAttribute("href") || "") : "";
+        if (/play/i.test(href) && !/playlist|replay/i.test(href)) return b;
+      }
+      return null;
+    };
+    const findPauseBtn = () => {
+      const direct = document.querySelector(
+        '[class*="VibePlayerBar_root"] button[data-test-id="PAUSE_BUTTON"], ' +
+        '[class*="VibePage_playerBlock"] button[data-test-id="PAUSE_BUTTON"], ' +
         'button[data-test-id="PAUSE_BUTTON"], ' +
         '[class*="VibePlayerBar_root"] button[aria-label*="Пауз"], ' +
+        '[class*="VibePlayerBar_root"] button[aria-label*="Pause"], ' +
         '[class*="PlayerBar_root"] button[aria-label*="Пауз"], ' +
         '[class*="VibePage_playerBlock"] button[aria-label*="Пауз"]'
       );
+      if (direct) return direct;
+      const vibeBtns = document.querySelectorAll('[class*="VibePlayerBar_root"] button, [class*="VibePage_playerBlock"] button');
+      for (const b of vibeBtns) {
+        const useEl = b.querySelector("use");
+        const href = useEl ? (useEl.getAttribute("xlink:href") || useEl.getAttribute("href") || "") : "";
+        if (/pause/i.test(href)) return b;
+      }
+      return null;
+    };
     const hasTrackLoaded = () => {
       if (window.__MARYF_LAST_TRACK__?.title) return true;
+      const tn = document.querySelector('[class*="VibePlayerBar_trackName"]');
+      if (tn && (tn.textContent || "").trim().length > 0) return true;
       const bar = document.querySelector('[class*="VibePlayerBar_root"], [class*="PlayerBar_root"]');
       if (bar) {
         const imgs = bar.querySelectorAll('img[src*="get-music-content"], img[src*="get-music-user-playlist"]');
@@ -2353,14 +2685,17 @@
     let lastClickAt = 0;
     const loop = setInterval(() => {
       if (finished) return;
-      if (location.pathname !== "/") {
+      dbg.path = location.pathname;
+      if (!isWavePath()) {
         finished = true;
+        dbg.state = "left-wave";
         clearInterval(loop);
         restoreAll();
         return;
       }
-      if (Date.now() - tStart > 14000) {
+      if (Date.now() - tStart > 16000) {
         finished = true;
+        dbg.state = "timeout";
         clearInterval(loop);
         restoreAll();
         return;
@@ -2368,24 +2703,29 @@
       if (window.__MARYF_PRELOADING__) muteAll();
 
       const loaded = hasTrackLoaded();
+      dbg.loaded = loaded;
       const pauseBtn = findPauseBtn();
       if (loaded && pauseBtn) {
+        dbg.state = "loaded-and-pausing";
         finishWithPause();
         return;
       }
       if (loaded && !pauseBtn) {
-        // Track is already loaded and paused!
         finished = true;
+        dbg.state = "already-loaded-paused";
         clearInterval(loop);
         restoreAll();
         return;
       }
 
-      // Click Play once React/Sonata mounts (wait 1.8s initially, retry every 1.6s if click was swallowed during hydration)
+      // Click Play once React/Sonata mounts (wait 1.6s initially, retry every 1.5s if click was swallowed during hydration)
       const now = Date.now();
       const playBtn = findPlayBtn();
-      if (playBtn && !playBtn.disabled && !pauseBtn && clicks < maxClicks && now - lastClickAt >= 1600 && now - tStart >= 1800) {
+      dbg.foundPlay = Boolean(playBtn);
+      if (playBtn && !playBtn.disabled && !pauseBtn && clicks < maxClicks && now - lastClickAt >= 1500 && now - tStart >= 1600) {
         clicks++;
+        dbg.clicks = clicks;
+        dbg.state = "clicking-play";
         lastClickAt = now;
         window.__MARYF_PRELOADING__ = true;
         muteAll();

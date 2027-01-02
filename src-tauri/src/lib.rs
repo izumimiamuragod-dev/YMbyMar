@@ -77,24 +77,32 @@ pub fn run() {
     let rpc = Arc::new(DiscordRpc::new(store.clone()));
     let scrobbler = Arc::new(LastFmScrobbler::new(store.clone()));
 
+    let anim_active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let app_state = AppState {
         store: store.clone(),
         rpc: rpc.clone(),
         scrobbler,
         last_player_state: std::sync::Mutex::new(None),
+        anim_active: anim_active_flag.clone(),
     };
 
     let start_minimized = std::env::args().any(|a| a == "--minimized")
         || store.get_bool("modSettings.window.minimizedStart", false);
 
+    let anim_flag_si = anim_active_flag.clone();
     tauri::Builder::default()
         .manage(app_state)
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(move |app, _args, _cwd| {
+            // Do NOT launch a second app! Show system dialog "Yandex Music уже запущена"
+            // and raise the already running window if it was hidden/minimized.
+            win_sys::show_already_running_dialog();
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.set_focus();
+                anim_flag_si.store(true, std::sync::atomic::Ordering::Release);
                 let _ = app.emit("window-visibility-changed", true);
+                let _ = app.emit_to("main", "window-animation-active", true);
             }
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -135,6 +143,7 @@ pub fn run() {
             commands::set_autostart,
             commands::get_autostart_status,
             commands::check_updates,
+            commands::download_and_install_update,
             commands::lastfm_login,
             commands::lastfm_logout,
             commands::lastfm_get_user,
@@ -237,12 +246,20 @@ pub fn run() {
                             if let Some(win) = app.get_webview_window("main") {
                                 if win.is_visible().unwrap_or(false) {
                                     let _ = win.hide();
+                                    if let Some(st) = app.try_state::<AppState>() {
+                                        st.anim_active.store(false, std::sync::atomic::Ordering::Release);
+                                    }
                                     let _ = app.emit("window-visibility-changed", false);
+                                    let _ = app.emit_to("main", "window-animation-active", false);
                                 } else {
                                     let _ = win.show();
                                     let _ = win.unminimize();
                                     let _ = win.set_focus();
+                                    if let Some(st) = app.try_state::<AppState>() {
+                                        st.anim_active.store(true, std::sync::atomic::Ordering::Release);
+                                    }
                                     let _ = app.emit("window-visibility-changed", true);
+                                    let _ = app.emit_to("main", "window-animation-active", true);
                                 }
                             }
                         }
@@ -390,7 +407,6 @@ pub fn run() {
             let store_for_ev = store.clone();
             let app_for_ev = app.handle().clone();
             let win_for_ev = win.clone();
-            let anim_active_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let anim_flag_ev = anim_active_flag.clone();
             win.on_window_event(move |event| match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -468,11 +484,10 @@ pub fn run() {
                 }
             });
 
-            // --- Startup GitHub update check (runs fully in background, asks user, NEVER auto-updates) ---
+            // --- Startup GitHub update check (runs fully in background, NEVER blocks app launch!) ---
             let app_for_upd = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                // Give the splash animation and UI time to finish rendering first
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
                 let info = updater::check_for_updates().await;
                 if info.available {
                     let _ = app_for_upd.emit_to("main", "maryf:update-available", info);

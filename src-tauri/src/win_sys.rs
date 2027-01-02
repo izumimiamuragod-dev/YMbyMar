@@ -92,8 +92,9 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// Aggressively trim working-set RAM of ym-maryf.exe AND all descendant msedgewebview2.exe processes.
-/// Frees idle/startup/decoded pages back to Windows without breaking playback or state.
+/// Trim working-set RAM of ym-maryf.exe and descendant msedgewebview2.exe processes,
+/// EXCLUDING `--type=gpu-process` (emptying GPU working set while hidden in tray can trigger
+/// WebGL context loss / frozen "Моя волна" animation after long inactivity!).
 #[cfg(windows)]
 pub fn trim_app_memory() {
     use std::collections::{HashMap, HashSet};
@@ -106,6 +107,52 @@ pub fn trim_app_memory() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
     };
+
+    // Build set of GPU process PIDs once via PowerShell-free check? Better: skip PIDs whose
+    // command line is unavailable or matches gpu-process by querying NT/WMI? Wait: fast native
+    // approach with zero subprocess spawns is checking `IsGpu` isn't trivial without NtQuery,
+    // so we safely trim only our own host process + browser/utility/renderer processes that are
+    // safe to page out, OR check `--type=gpu-process` via fast PEB? Actually checking via
+    // `NtQueryInformationProcess` adds deps, whereas querying `ProcessCommandLineInformation`
+    // is Windows 8.1+ with zero extra crates!
+    fn is_gpu_process(h: *mut core::ffi::c_void) -> bool {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct UnicodeString {
+                length: u16,
+                maximum_length: u16,
+                buffer: *mut u16,
+            }
+            extern "system" {
+                fn NtQueryInformationProcess(
+                    process_handle: *mut core::ffi::c_void,
+                    info_class: u32,
+                    info: *mut core::ffi::c_void,
+                    info_len: u32,
+                    return_len: *mut u32,
+                ) -> i32;
+            }
+            // ProcessCommandLineInformation = 60
+            let mut buf = vec![0u8; 4096];
+            let mut ret_len: u32 = 0;
+            let status = unsafe {
+                NtQueryInformationProcess(h, 60, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut ret_len)
+            };
+            if status != 0 {
+                // If we cannot inspect command line, stay safe and skip trimming it
+                return true;
+            }
+            let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
+            if us.buffer.is_null() || us.length == 0 {
+                return false;
+            }
+            let chars = (us.length / 2) as usize;
+            let slice = unsafe { std::slice::from_raw_parts(us.buffer, chars) };
+            let cmd = String::from_utf16_lossy(slice);
+            cmd.contains("--type=gpu-process")
+        }
+    }
 
     unsafe {
         let _ = K32EmptyWorkingSet(GetCurrentProcess());
@@ -132,7 +179,7 @@ pub fn trim_app_memory() {
         }
         CloseHandle(snap);
 
-        // BFS all descendant processes (WebView2 browser, renderer, GPU, utilities)
+        // BFS all descendant processes (skipping gpu-process so WebGL never loses context!)
         let mut queue = vec![my_pid];
         let mut visited = HashSet::new();
         visited.insert(my_pid);
@@ -147,7 +194,9 @@ pub fn trim_app_memory() {
                             kid,
                         );
                         if !h.is_null() {
-                            let _ = K32EmptyWorkingSet(h);
+                            if !is_gpu_process(h) {
+                                let _ = K32EmptyWorkingSet(h);
+                            }
                             CloseHandle(h);
                         }
                     }
@@ -156,6 +205,39 @@ pub fn trim_app_memory() {
         }
     }
 }
+
+/// Show native Windows dialog `"Yandex Music уже запущена"` when user starts a second instance.
+/// Non-blocking (spawns a short-lived thread) and deduplicated so rapid double-clicks don't stack popups.
+#[cfg(windows)]
+pub fn show_already_running_dialog() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+    if DIALOG_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("already-running-dialog".into())
+        .spawn(|| {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+            };
+            let title: Vec<u16> = "Яндекс Музыка by:Maryf\0".encode_utf16().collect();
+            let text: Vec<u16> = "Yandex Music уже запущена\0".encode_utf16().collect();
+            unsafe {
+                MessageBoxW(
+                    core::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
+                );
+            }
+            DIALOG_OPEN.store(false, Ordering::Release);
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+pub fn show_already_running_dialog() {}
 
 #[cfg(not(windows))]
 pub fn trim_app_memory() {}

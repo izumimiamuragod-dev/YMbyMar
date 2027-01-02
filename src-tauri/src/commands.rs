@@ -15,6 +15,7 @@ pub struct AppState {
     pub rpc: Arc<DiscordRpc>,
     pub scrobbler: Arc<LastFmScrobbler>,
     pub last_player_state: std::sync::Mutex<Option<Value>>,
+    pub anim_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[tauri::command]
@@ -142,6 +143,7 @@ pub fn window_action(app: AppHandle, state: tauri::State<'_, AppState>, action: 
             state.store.flush_if_dirty();
             if state.store.get_bool("modSettings.window.toTray", true) {
                 let _ = win.hide();
+                state.anim_active.store(false, std::sync::atomic::Ordering::Release);
                 let _ = app.emit("window-visibility-changed", false);
                 let _ = app.emit_to("main", "window-animation-active", false);
                 win_sys::trim_app_memory();
@@ -153,6 +155,7 @@ pub fn window_action(app: AppHandle, state: tauri::State<'_, AppState>, action: 
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
+            state.anim_active.store(true, std::sync::atomic::Ordering::Release);
             let _ = app.emit("window-visibility-changed", true);
             let _ = app.emit_to("main", "window-animation-active", true);
         }
@@ -240,8 +243,9 @@ pub fn player_state_update(
                 existing.clone()
             }
             None => {
-                *guard = Some(payload.clone());
-                payload.clone()
+                let cloned = payload.clone();
+                *guard = Some(payload);
+                cloned
             }
         }
     };
@@ -342,6 +346,14 @@ pub fn get_autostart_status() -> bool {
 #[tauri::command]
 pub async fn check_updates() -> UpdateInfo {
     updater::check_for_updates().await
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+) -> Result<(), String> {
+    updater::download_and_install_update(app, download_url).await
 }
 
 #[tauri::command]
